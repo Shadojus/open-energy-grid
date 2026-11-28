@@ -1,14 +1,16 @@
+#!/usr/bin/env node
 import { createInterface } from 'node:readline';
-import { fileURLToPath } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import * as core from './index.mjs';
 
 export const PROTOCOL_VERSION = '2024-11-05';
-const country = { type: 'string', description: 'Country code (DE, AT, CH, FR, NO, SE, DK, NL, ES, PL) or bidding zone' };
+const country = { type: 'string', description: 'Country code (DE, AT, CH, FR, NO, SE, DK, NL, ES, PL) or bidding zone (DE-LU, NO1, NO2, DK1, DK2, SE3, etc.)' };
 export const TOOLS = [
   { name: 'get_grid_mix', description: 'Generation mix (MW), renewable share and CO2 intensity (g/kWh) for a country.', inputSchema: { type: 'object', properties: { country, live: { type: 'boolean' } }, required: ['country'] } },
   { name: 'get_spot_prices', description: 'Day-ahead spot prices in EUR/MWh for a bidding zone.', inputSchema: { type: 'object', properties: { zone: country, live: { type: 'boolean' } }, required: ['zone'] } },
   { name: 'optimal_window', description: 'Best contiguous smart-charging window in the next 24h.', inputSchema: { type: 'object', properties: { country, durationHours: { type: 'integer', minimum: 1, maximum: 24 }, mode: { enum: ['greenest', 'cheapest', 'balanced'] } }, required: ['country'] } },
-  { name: 'chargers_near', description: 'Public fast-charging hubs near a coordinate.', inputSchema: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' }, radiusKm: { type: 'number' }, minKw: { type: 'number' } }, required: ['lat', 'lng'] } },
+  { name: 'chargers_near', description: 'Public fast-charging hubs near a coordinate (curated offline dataset).', inputSchema: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' }, radiusKm: { type: 'number' }, minKw: { type: 'number' } }, required: ['lat', 'lng'] } },
 ];
 
 async function callTool(name, a = {}) {
@@ -56,4 +58,10 @@ export function startStdio(input = process.stdin, output = process.stdout) {
   return new Promise((res) => rl.on('close', res));
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) startStdio();
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try { return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href; }
+  catch { return false; }
+})();
+
+if (isMain) startStdio();

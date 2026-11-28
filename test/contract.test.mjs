@@ -77,12 +77,18 @@ test('getSpotPrices seed + live mock', async () => {
   assert.equal(p.hours.length, 24);
   assert.ok(p.minEurMwh <= p.avgEurMwh && p.avgEurMwh <= p.maxEurMwh);
 
-  const mockPrice = async () => ({
-    ok: true, status: 200,
-    async json() { return { unix_seconds: [1700000000, 1700003600], price: [40.5, 60.5] }; },
-  });
+  const mockPrice = async (url) => {
+    assert.ok(url.includes('?bzn=FR'), `expected ?bzn=FR, got ${url}`);
+    assert.ok(!url.includes('bidding_zone'), 'must never send deprecated bidding_zone param');
+    return {
+      ok: true, status: 200,
+      async json() { return { unix_seconds: [1700000000, 1700003600], price: [40.5, 60.5] }; },
+    };
+  };
   const live = await core.getSpotPrices('FR', { live: true, fetchImpl: mockPrice });
   assert.equal(live.live, true);
+  assert.equal(live.isLive, true);
+  assert.equal(live.fallback, false);
   assert.equal(live.avgEurMwh, 50.5);
 });
 
@@ -231,5 +237,94 @@ test('build-data.mjs creates sqlite DB cleanly', () => {
     assert.ok(existsSync(tmp));
   } finally {
     rmSync(tmp, { force: true });
+  }
+});
+
+test('remediation regressions: NO1/DK1 zones, parallel SMARD without 1224, fallback metadata, CLI, HEAD, self-contained docs & workflows', async () => {
+  const { readFileSync } = await import('node:fs');
+
+  // 1. Zone aliases NO1, DK1, DK2 + fallback metadata
+  assert.equal(core.resolveCountry('NO1'), 'NO');
+  assert.deepEqual(core.resolveZone('NO1'), { country: 'NO', zone: 'NO1' });
+  assert.deepEqual(core.resolveZone('DK'), { country: 'DK', zone: 'DK1' });
+  assert.deepEqual(core.resolveZone('DK2'), { country: 'DK', zone: 'DK2' });
+
+  let capturedUrl = '';
+  const no1Price = await core.getSpotPrices('NO1', {
+    live: true,
+    fetchImpl: async (u) => { capturedUrl = u; return { ok: true, status: 200, async json() { return { unix_seconds: [1700000000], price: [42.25] }; } }; },
+  });
+  assert.match(capturedUrl, /\?bzn=NO1$/);
+  assert.equal(no1Price.zone, 'NO1');
+  assert.equal(no1Price.country, 'NO');
+  assert.equal(no1Price.isLive, true);
+
+  const dkFallback = await core.getGridMix('DK', {
+    live: true,
+    fetchImpl: async () => ({ ok: false, status: 404, async json() { return {}; } }),
+  });
+  assert.equal(dkFallback.source, 'seed');
+  assert.equal(dkFallback.isLive, false);
+  assert.equal(dkFallback.fallback, true);
+  assert.match(dkFallback.liveError, /404/);
+
+  // 2. SMARD: dead nuclear filter 1224 removed + parallel Promise.all execution + strict host allowlist
+  assert.equal(core.SMARD_FILTERS[1224], undefined);
+  assert.deepEqual([...core.ALLOWED_HOSTS].sort(), ['api.energy-charts.info', 'www.smard.de']);
+  let inflight = 0, maxInflight = 0;
+  await core.fetchSmardMix('DE', {
+    fetchImpl: async (u) => {
+      if (u.endsWith('index_hour.json')) return { ok: true, status: 200, async json() { return { timestamps: [1700000000000] }; } };
+      inflight++;
+      maxInflight = Math.max(maxInflight, inflight);
+      await new Promise((r) => setTimeout(r, 25));
+      inflight--;
+      return { ok: true, status: 200, async json() { return { series: [[1700000000000, 500]] }; } };
+    },
+  });
+  assert.ok(maxInflight >= 4, `expected parallel SMARD fetches, got maxInflight=${maxInflight}`);
+
+  // 3. Entrypoint shebang + CLI aliases, comma/space coords, boolean flag ordering
+  const mcpSrc = readFileSync(join(root, 'src', 'mcp.mjs'), 'utf8');
+  assert.ok(mcpSrc.startsWith('#!/usr/bin/env node\n') || mcpSrc.startsWith('#!/usr/bin/env node\r\n'));
+
+  const out = [];
+  await runCli(['optimal-window', 'DE', '--duration', '4', '--mode', 'balanced'], (s) => out.push(s));
+  assert.equal(JSON.parse(out.pop()).durationHours, 4);
+
+  await runCli(['chargers', '52.52,13.405', '--radius', '50', '--min-kw', '200'], (s) => out.push(s));
+  const cComma = JSON.parse(out.pop());
+  await runCli(['chargers', '52.52', '13.405', '--radius', '50', '--min-kw', '200'], (s) => out.push(s));
+  const cSpace = JSON.parse(out.pop());
+  assert.equal(cComma.length, cSpace.length);
+  assert.ok(cComma.length >= 1);
+
+  await runCli(['grid', '--json', 'DE'], (s) => out.push(s));
+  assert.equal(JSON.parse(out.pop()).country, 'DE');
+
+  // 4. HTTP HEAD empty body & Null-Island validation
+  const srv = createApp();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    const headRes = await fetch(`${base}/v1/grid/DE`, { method: 'HEAD' });
+    assert.equal(headRes.status, 200);
+    assert.equal(await headRes.text(), '');
+    assert.equal((await fetch(`${base}/v1/chargers/near`)).status, 400);
+    assert.equal((await fetch(`${base}/v1/chargers/near?lat=&lng=`)).status, 400);
+  } finally {
+    srv.close();
+  }
+
+  // 5. Self-contained docs/ & workflow_dispatch-only workflows
+  assert.ok(existsSync(join(root, 'docs', 'seed.json')));
+  assert.ok(existsSync(join(root, 'docs', '.nojekyll')));
+  const appJs = readFileSync(join(root, 'docs', 'app.js'), 'utf8');
+  assert.doesNotMatch(appJs, /bidding_zone=/);
+  assert.ok(appJs.indexOf("'./seed.json'") < appJs.indexOf("'../data/seed.json'"));
+  for (const wf of ['.github/workflows/ci.yml', '.github/workflows/pages.yml']) {
+    const yml = readFileSync(join(root, wf), 'utf8');
+    assert.match(yml, /workflow_dispatch:/);
+    assert.doesNotMatch(yml, /\bpush:|\bpull_request:/);
   }
 });

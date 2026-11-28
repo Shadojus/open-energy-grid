@@ -32,7 +32,9 @@ class TestEnergyGridCore(unittest.TestCase):
     def test_resolve_country_and_zone(self) -> None:
         self.assertEqual(resolve_country("de"), "DE")
         self.assertEqual(resolve_country("DE-LU"), "DE")
+        self.assertEqual(resolve_country("no1"), "NO")
         self.assertEqual(resolve_country("no2"), "NO")
+        self.assertEqual(resolve_country("dk1"), "DK")
         self.assertEqual(resolve_country("SE3"), "SE")
         with self.assertRaises(ValueError):
             resolve_country("ZZ")
@@ -205,6 +207,23 @@ class TestEnergyGridCore(unittest.TestCase):
             chargers_near(50, 10, radius_km=0)
         with self.assertRaises(ValueError):
             chargers_near(50, 10, radius_km=-5)
+
+    def test_cli_entry(self) -> None:
+        from shadojus_energy_grid.cli import main as cli_main
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["optimal-window", "DE", "--duration", "3", "--mode", "balanced"])
+        self.assertEqual(rc, 0)
+        self.assertIn('"durationHours": 3', buf.getvalue())
+
+        buf2 = io.StringIO()
+        with redirect_stdout(buf2):
+            rc2 = cli_main(["chargers", "52.52,13.405", "--radius", "50", "--min-kw", "150"])
+        self.assertEqual(rc2, 0)
+        self.assertIn('"distanceKm"', buf2.getvalue())
 
 
 if __name__ == "__main__":

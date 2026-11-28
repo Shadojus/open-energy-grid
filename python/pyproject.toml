@@ -12,6 +12,10 @@ authors = [{ name = "shadojus" }]
 keywords = ["energy", "grid", "co2", "spot-price", "ev-charging", "smart-charging"]
 dependencies = []
 
+[project.scripts]
+open-energy-grid = "shadojus_energy_grid.cli:main"
+oeg = "shadojus_energy_grid.cli:main"
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["shadojus_energy_grid*"]

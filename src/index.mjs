@@ -1,5 +1,6 @@
 // @shadojus/open-energy-grid — zero-dependency core.
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -15,7 +16,23 @@ export const SOURCE_KEYS = ['solarMw', 'windOnshoreMw', 'windOffshoreMw', 'hydro
 export const EMISSION_FACTORS = { solarMw: 41, windOnshoreMw: 11, windOffshoreMw: 12, hydroMw: 24, biomassMw: 230, nuclearMw: 12, gasMw: 490, coalMw: 820 };
 const RENEWABLE = ['solarMw', 'windOnshoreMw', 'windOffshoreMw', 'hydroMw', 'biomassMw'];
 export const MODES = ['greenest', 'cheapest', 'balanced'];
-export const ALLOWED_HOSTS = new Set(['api.energy-charts.info', 'www.smard.de', 'api.openchargemap.io', 'www.bundesnetzagentur.de']);
+export const ALLOWED_HOSTS = new Set(['api.energy-charts.info', 'www.smard.de']);
+export const LIVE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+export const ZONE_ALIASES = Object.freeze({
+  'DE-LU': 'DE',
+  AT: 'AT',
+  CH: 'CH',
+  FR: 'FR',
+  NL: 'NL',
+  ES: 'ES',
+  PL: 'PL',
+  NO1: 'NO', NO2: 'NO', NO3: 'NO', NO4: 'NO', NO5: 'NO',
+  DK1: 'DK', DK2: 'DK',
+  SE1: 'SE', SE2: 'SE', SE3: 'SE', SE4: 'SE',
+});
+
+const _liveMemCache = new Map();
 
 export class EnergyGridError extends Error {
   constructor(message, code = 'bad_request', status = 400) { super(message); this.name = 'EnergyGridError'; this.code = code; this.status = status; }
@@ -24,12 +41,49 @@ export class EnergyGridError extends Error {
 // ---------- helpers ----------
 const round = (n, d = 1) => { const f = 10 ** d; return Math.round(n * f) / f; };
 
-export function resolveCountry(input) {
+export function resolveZone(input) {
   const s = seed();
-  const k = String(input ?? '').toUpperCase();
-  if (s.countries[k]) return k;
-  for (const [cc, c] of Object.entries(s.countries)) if (c.zone === k) return cc;
-  throw new EnergyGridError(`unknown country/zone '${input}'. Supported: ${Object.keys(s.countries).join(', ')}`, 'unknown_country', 404);
+  const k = String(input ?? '').trim().toUpperCase();
+  if (!k) throw new EnergyGridError(`unknown country/zone '${input}'. Supported: ${Object.keys(s.countries).join(', ')}`, 'unknown_country', 404);
+  if (s.countries[k]) return { country: k, zone: s.countries[k].zone };
+  if (ZONE_ALIASES[k]) return { country: ZONE_ALIASES[k], zone: k };
+  for (const [cc, c] of Object.entries(s.countries)) if (c.zone.toUpperCase() === k) return { country: cc, zone: c.zone };
+  throw new EnergyGridError(`unknown country/zone '${input}'. Supported: ${Object.keys(s.countries).join(', ')}, NO1..NO5, DK1..DK2, SE1..SE4`, 'unknown_country', 404);
+}
+
+export function resolveCountry(input) {
+  return resolveZone(input).country;
+}
+
+export function clearLiveCache() {
+  _liveMemCache.clear();
+}
+
+function readCachedLive(key, useSharedCache) {
+  if (!useSharedCache) return null;
+  const mem = _liveMemCache.get(key);
+  if (mem && Date.now() - mem.at < LIVE_CACHE_TTL_MS) return mem.value;
+  const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const p = join(tmpdir(), `open-energy-grid-${safeKey}.json`);
+  if (existsSync(p)) {
+    try {
+      const parsed = JSON.parse(readFileSync(p, 'utf8'));
+      if (parsed && parsed.value && Date.now() - parsed.at < LIVE_CACHE_TTL_MS) {
+        _liveMemCache.set(key, parsed);
+        return parsed.value;
+      }
+    } catch { /* ignore stale/corrupt cache */ }
+  }
+  return null;
+}
+
+function writeCachedLive(key, value, useSharedCache) {
+  if (!useSharedCache) return;
+  const entry = { at: Date.now(), value };
+  _liveMemCache.set(key, entry);
+  const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, '_');
+  const p = join(tmpdir(), `open-energy-grid-${safeKey}.json`);
+  try { writeFileSync(p, JSON.stringify(entry)); } catch { /* ignore */ }
 }
 
 export function summarize(mix) {
@@ -51,16 +105,37 @@ export function assertAllowed(url) {
   return u;
 }
 
-export async function safeFetchJson(url, { fetchImpl = globalThis.fetch, timeoutMs = 8000 } = {}) {
+export async function safeFetchJson(url, { fetchImpl = globalThis.fetch, timeoutMs = 15000 } = {}) {
   const u = assertAllowed(url);
   if (typeof fetchImpl !== 'function') throw new EnergyGridError('no fetch available', 'no_fetch', 500);
-  const ctl = new AbortController();
-  const t = setTimeout(() => ctl.abort(), timeoutMs);
-  try {
-    const r = await fetchImpl(u.href, { signal: ctl.signal, headers: { accept: 'application/json', 'user-agent': 'open-energy-grid/0.1' } });
-    if (!r.ok) throw new EnergyGridError(`upstream ${r.status}`, 'upstream_error', 502);
-    return await r.json();
-  } finally { clearTimeout(t); }
+  const isDefaultFetch = fetchImpl === globalThis.fetch;
+  const attempts = isDefaultFetch ? 3 : 1;
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), timeoutMs);
+    try {
+      const r = await fetchImpl(u.href, { signal: ctl.signal, headers: { accept: 'application/json', 'user-agent': 'open-energy-grid/0.1' } });
+      if (!r.ok) {
+        const err = new EnergyGridError(`upstream ${r.status}`, 'upstream_error', 502);
+        err.upstreamStatus = r.status;
+        throw err;
+      }
+      return await r.json();
+    } catch (err) {
+      lastErr = err;
+      const retryable = err?.upstreamStatus === 429 || (err?.upstreamStatus >= 500) || !(err instanceof EnergyGridError);
+      if (i + 1 < attempts && retryable) {
+        const delayMs = err?.upstreamStatus === 429 ? 1600 * (i + 1) : 500 * (i + 1);
+        await new Promise((res) => setTimeout(res, delayMs));
+        continue;
+      }
+      throw err;
+    } finally {
+      clearTimeout(t);
+    }
+  }
+  throw lastErr;
 }
 
 // ---------- parsers: Energy-Charts ----------
@@ -91,7 +166,17 @@ export function parseEnergyChartsPrice(json) {
 }
 
 // ---------- parsers: SMARD ----------
-export const SMARD_FILTERS = { 1223: 'coalMw', 1224: 'nuclearMw', 1225: 'windOffshoreMw', 4067: 'windOnshoreMw', 4068: 'solarMw', 4069: 'coalMw', 4070: null, 1226: 'hydroMw', 4066: 'biomassMw', 4071: 'gasMw', 1227: null };
+// Active German SMARD generation filters (dead nuclear filter 1224 removed).
+export const SMARD_FILTERS = {
+  1223: 'coalMw',
+  1225: 'windOffshoreMw',
+  4067: 'windOnshoreMw',
+  4068: 'solarMw',
+  4069: 'coalMw',
+  1226: 'hydroMw',
+  4066: 'biomassMw',
+  4071: 'gasMw',
+};
 
 /** Parse a SMARD chart_data series ({series:[[ms, value|null],...]}) → [{ts(sec), value}] */
 export function parseSmardSeries(json) {
@@ -99,18 +184,69 @@ export function parseSmardSeries(json) {
   return json.series.filter((p) => Array.isArray(p) && typeof p[1] === 'number').map(([ms, v]) => ({ ts: Math.floor(ms / 1000), value: v }));
 }
 
-async function smardLatest(filter, region, opts) {
+async function smardLatest(filter, region, opts, sharedStamp) {
   const base = `https://www.smard.de/app/chart_data/${filter}/${region}`;
-  const idx = await safeFetchJson(`${base}/index_hour.json`, opts);
-  const stamps = idx?.timestamps;
-  if (!Array.isArray(stamps) || !stamps.length) throw new EnergyGridError('SMARD index empty', 'parse_error', 502);
-  const last = stamps[stamps.length - 1];
+  let last = sharedStamp;
+  if (!last) {
+    const idx = await safeFetchJson(`${base}/index_hour.json`, opts);
+    const stamps = idx?.timestamps;
+    if (!Array.isArray(stamps) || !stamps.length) throw new EnergyGridError('SMARD index empty', 'parse_error', 502);
+    last = stamps[stamps.length - 1];
+  }
   const data = parseSmardSeries(await safeFetchJson(`${base}/${filter}_${region}_hour_${last}.json`, opts));
+  if (!data.length) throw new EnergyGridError(`SMARD series empty for ${filter}`, 'parse_error', 502);
   return data[data.length - 1];
 }
 
-// ---------- parsers: chargers ----------
-/** OpenChargeMap /v3/poi array → normalized chargers. */
+function berlinMondayMs(nowMs = Date.now()) {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Europe/Berlin',
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    weekday: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+  });
+  const parts = Object.fromEntries(fmt.formatToParts(new Date(nowMs)).map((p) => [p.type, p.value]));
+  const dowMap = { Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 };
+  const wk = String(parts.weekday || '').slice(0, 3);
+  const daysSinceMon = dowMap[wk] ?? 0;
+  // Walk back to Monday noon UTC, then find exact 00:00:00 Europe/Berlin for that calendar Monday
+  const monNoonUtc = Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day) - daysSinceMon, 12, 0, 0);
+  const monParts = Object.fromEntries(fmt.formatToParts(new Date(monNoonUtc)).map((p) => [p.type, p.value]));
+  const h = Number(monParts.hour) % 24;
+  return monNoonUtc - (h * 3600 + Number(monParts.minute) * 60 + Number(monParts.second)) * 1000;
+}
+
+export async function fetchSmardMix(region, opts = {}) {
+  const smardOpts = { ...opts, timeoutMs: opts.timeoutMs ?? 8000 };
+  const entries = Object.entries(SMARD_FILTERS).filter(([, key]) => Boolean(key));
+  const isDefaultFetch = !opts.fetchImpl || opts.fetchImpl === globalThis.fetch;
+  let points;
+  if (isDefaultFetch) {
+    const guessedStamp = berlinMondayMs();
+    try {
+      points = await Promise.all(entries.map(async ([f, key]) => ({ key, p: await smardLatest(f, region, smardOpts, guessedStamp) })));
+    } catch {
+      points = null;
+    }
+  }
+  if (!points) {
+    const [firstFilter] = entries[0];
+    const idx = await safeFetchJson(`https://www.smard.de/app/chart_data/${firstFilter}/${region}/index_hour.json`, smardOpts);
+    const stamps = idx?.timestamps;
+    if (!Array.isArray(stamps) || !stamps.length) throw new EnergyGridError('SMARD index empty', 'parse_error', 502);
+    const last = stamps[stamps.length - 1];
+    points = await Promise.all(entries.map(async ([f, key]) => ({ key, p: await smardLatest(f, region, smardOpts, last) })));
+  }
+  const mix = Object.fromEntries(SOURCE_KEYS.map((k) => [k, 0]));
+  let ts = 0;
+  for (const { key, p } of points) {
+    mix[key] += Math.max(0, Math.round(p.value));
+    ts = Math.max(ts, p.ts);
+  }
+  return { mix, ts };
+}
+
+// ---------- offline import parsers: EV chargers ----------
+/** OpenChargeMap /v3/poi offline JSON array → normalized chargers. */
 export function parseOpenChargeMap(arr) {
   if (!Array.isArray(arr)) throw new EnergyGridError('unexpected OCM payload', 'parse_error', 502);
   return arr.filter((p) => p?.AddressInfo && Number.isFinite(p.AddressInfo.Latitude)).map((p) => {
@@ -124,7 +260,7 @@ export function parseOpenChargeMap(arr) {
   });
 }
 
-/** BNetzA Ladesäulenregister CSV (semicolon, German headers) → normalized chargers. */
+/** BNetzA Ladesäulenregister offline CSV (semicolon, German headers) → normalized chargers. */
 export function parseBnetzaCsv(text) {
   const lines = String(text).replace(/^\uFEFF/, '').split(/\r?\n/).filter((l) => l.trim());
   const hi = lines.findIndex((l) => /Betreiber/i.test(l) && /Breitengrad/i.test(l));
@@ -140,55 +276,92 @@ export function parseBnetzaCsv(text) {
 }
 
 // ---------- public API ----------
-const SMARD_REGION = { DE: 'DE' };
+const SMARD_REGION = { DE: 'DE', AT: 'AT' };
 
-export async function getGridMix(country, { live = false, fetchImpl, hour } = {}) {
-  const cc = resolveCountry(country);
-  const meta = seed().countries[cc];
+export async function getGridMix(country, { live = false, fetchImpl, hour, timeoutMs = 15000 } = {}) {
+  const { country: cc, zone } = resolveZone(country);
+  const useSharedCache = !fetchImpl || fetchImpl === globalThis.fetch;
+  let liveError;
   if (live) {
-    const opts = { fetchImpl };
+    const cached = readCachedLive(`grid:${cc}:${zone}`, useSharedCache);
+    if (cached) return { ...cached, zone };
+    const opts = { fetchImpl, timeoutMs };
+    const errors = [];
     try {
       const rows = parseEnergyChartsPower(await safeFetchJson(`https://api.energy-charts.info/public_power?country=${cc.toLowerCase()}`, opts));
       const row = [...rows].reverse().find((r) => SOURCE_KEYS.some((k) => r[k] > 0));
       if (row) {
         const mix = Object.fromEntries(SOURCE_KEYS.map((k) => [k, Math.round(row[k])]));
-        return { country: cc, zone: meta.zone, source: 'energy-charts', live: true, timestamp: new Date(row.ts * 1000).toISOString(), ...summarize(mix), ...mix, license: 'CC BY 4.0', attribution: 'Fraunhofer ISE, energy-charts.info' };
+        const out = {
+          country: cc, zone, source: 'energy-charts', live: true, isLive: true, fallback: false,
+          timestamp: new Date(row.ts * 1000).toISOString(), ...summarize(mix), ...mix,
+          license: 'CC BY 4.0', attribution: 'Fraunhofer ISE, energy-charts.info',
+        };
+        writeCachedLive(`grid:${cc}:${zone}`, out, useSharedCache);
+        return out;
       }
-    } catch { /* fall through */ }
+      errors.push(`energy-charts public_power returned no non-zero rows for ${cc}`);
+    } catch (err) {
+      errors.push(`energy-charts (${cc}): ${err?.message ?? String(err)}`);
+    }
     if (SMARD_REGION[cc]) {
       try {
-        const mix = Object.fromEntries(SOURCE_KEYS.map((k) => [k, 0]));
-        let ts = 0;
-        for (const [f, key] of Object.entries(SMARD_FILTERS)) {
-          if (!key) continue;
-          const p = await smardLatest(f, SMARD_REGION[cc], opts);
-          mix[key] += Math.max(0, Math.round(p.value)); ts = Math.max(ts, p.ts);
-        }
-        return { country: cc, zone: meta.zone, source: 'smard', live: true, timestamp: new Date(ts * 1000).toISOString(), ...summarize(mix), ...mix, license: 'CC BY 4.0', attribution: 'Bundesnetzagentur | SMARD.de' };
-      } catch { /* fall through */ }
+        const { mix, ts } = await fetchSmardMix(SMARD_REGION[cc], opts);
+        const out = {
+          country: cc, zone, source: 'smard', live: true, isLive: true, fallback: false,
+          timestamp: new Date(ts * 1000).toISOString(), ...summarize(mix), ...mix,
+          license: 'CC BY 4.0', attribution: 'Bundesnetzagentur | SMARD.de',
+        };
+        writeCachedLive(`grid:${cc}:${zone}`, out, useSharedCache);
+        return out;
+      } catch (err) {
+        errors.push(`smard (${SMARD_REGION[cc]}): ${err?.message ?? String(err)}`);
+      }
     }
+    liveError = errors.join('; ') || `live public_power unavailable for ${cc}`;
   }
   const h = Number.isInteger(hour) ? hour : new Date().getUTCHours();
   if (h < 0 || h > 23) throw new EnergyGridError('hour must be 0..23');
   const e = seed().hourly[cc][h];
   const mix = Object.fromEntries(SOURCE_KEYS.map((k) => [k, e[k]]));
-  return { country: cc, zone: meta.zone, source: 'seed', live: false, hour: h, ...summarize(mix), ...mix, license: 'CC0-1.0 (synthetic)' };
+  return {
+    country: cc, zone, source: 'seed', live: false, isLive: false, fallback: Boolean(live),
+    ...(live && liveError ? { liveError } : {}),
+    hour: h, ...summarize(mix), ...mix, license: 'CC0-1.0 (synthetic)',
+  };
 }
 
-export async function getSpotPrices(zone, { live = false, fetchImpl } = {}) {
-  const cc = resolveCountry(zone);
-  const z = seed().countries[cc].zone;
+export async function getSpotPrices(zoneInput, { live = false, fetchImpl, timeoutMs = 15000 } = {}) {
+  const { country: cc, zone: z } = resolveZone(zoneInput);
+  const useSharedCache = !fetchImpl || fetchImpl === globalThis.fetch;
+  let liveError;
   if (live) {
+    const cached = readCachedLive(`price:${z}`, useSharedCache);
+    if (cached) return cached;
     try {
-      const rows = parseEnergyChartsPrice(await safeFetchJson(`https://api.energy-charts.info/price?bidding_zone=${encodeURIComponent(z)}`, { fetchImpl }));
+      const rows = parseEnergyChartsPrice(await safeFetchJson(`https://api.energy-charts.info/price?bzn=${encodeURIComponent(z)}`, { fetchImpl, timeoutMs }));
       if (rows.length) {
         const last = rows.slice(-96);
-        return { zone: z, country: cc, unit: 'EUR/MWh', source: 'energy-charts', live: true, license: 'CC BY 4.0', hours: last.map((r) => ({ timestamp: new Date(r.ts * 1000).toISOString(), priceEurMwh: r.priceEurMwh })), ...priceStats(last.map((r) => r.priceEurMwh)) };
+        const out = {
+          zone: z, country: cc, unit: 'EUR/MWh', source: 'energy-charts', live: true, isLive: true, fallback: false,
+          license: 'CC BY 4.0', attribution: 'Fraunhofer ISE, energy-charts.info',
+          hours: last.map((r) => ({ timestamp: new Date(r.ts * 1000).toISOString(), priceEurMwh: r.priceEurMwh })),
+          ...priceStats(last.map((r) => r.priceEurMwh)),
+        };
+        writeCachedLive(`price:${z}`, out, useSharedCache);
+        return out;
       }
-    } catch { /* fall through */ }
+      liveError = `energy-charts price returned empty series for bzn=${z}`;
+    } catch (err) {
+      liveError = `energy-charts price (bzn=${z}): ${err?.message ?? String(err)}`;
+    }
   }
   const hours = seed().hourly[cc].map((e) => ({ hour: e.hour, priceEurMwh: e.priceEurMwh }));
-  return { zone: z, country: cc, unit: 'EUR/MWh', source: 'seed', live: false, license: 'CC0-1.0 (synthetic)', hours, ...priceStats(hours.map((h) => h.priceEurMwh)) };
+  return {
+    zone: z, country: cc, unit: 'EUR/MWh', source: 'seed', live: false, isLive: false, fallback: Boolean(live),
+    ...(live && liveError ? { liveError } : {}),
+    license: 'CC0-1.0 (synthetic)', hours, ...priceStats(hours.map((h) => h.priceEurMwh)),
+  };
 }
 
 function priceStats(v) {
@@ -230,9 +403,13 @@ export function haversineKm(a, b, c, d) {
 }
 
 export function chargersNear(lat, lng, { radiusKm = 25, minKw = 50, chargers } = {}) {
+  if (lat === null || lat === undefined || String(lat).trim() === '' || lng === null || lng === undefined || String(lng).trim() === '') {
+    throw new EnergyGridError('lat and lng are required');
+  }
   lat = Number(lat); lng = Number(lng);
-  if (!(lat >= -90 && lat <= 90) || !(lng >= -180 && lng <= 180)) throw new EnergyGridError('lat/lng out of range');
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || !(lat >= -90 && lat <= 90) || !(lng >= -180 && lng <= 180)) throw new EnergyGridError('lat/lng out of range');
   if (!(Number(radiusKm) > 0)) throw new EnergyGridError('radiusKm must be > 0');
+  if (!Number.isFinite(Number(minKw))) throw new EnergyGridError('minKw must be numeric');
   return (chargers ?? seed().chargers)
     .map((c) => ({ ...c, distanceKm: round(haversineKm(lat, lng, c.lat, c.lng), 2) }))
     .filter((c) => c.distanceKm <= radiusKm && c.maxKw >= minKw)

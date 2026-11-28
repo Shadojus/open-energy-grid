@@ -1,6 +1,7 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { isIPv6 } from 'node:net';
 import * as core from './index.mjs';
 
@@ -61,10 +62,13 @@ export function createApp({ rateLimit = { limit: 60, windowMs: 60_000 }, fetchIm
     if ((m = path.match(/^\/v1\/prices\/([^/]+)$/))) return { body: await core.getSpotPrices(decodeURIComponent(m[1]), { live, fetchImpl }), cache: !live };
     if (path === '/v1/optimal-window') {
       if (!q.get('country')) throw new core.EnergyGridError('country is required');
-      return { body: core.optimalWindow(q.get('country'), { durationHours: q.has('durationHours') ? Number(q.get('durationHours')) : 3, mode: q.get('mode') || 'greenest' }) };
+      const durParam = q.has('durationHours') ? q.get('durationHours') : q.get('hours');
+      return { body: core.optimalWindow(q.get('country'), { durationHours: durParam !== null ? Number(durParam) : 3, mode: q.get('mode') || 'greenest' }) };
     }
     if (path === '/v1/chargers/near') {
-      if (!q.has('lat') || !q.has('lng')) throw new core.EnergyGridError('lat and lng are required');
+      if (!q.has('lat') || !q.has('lng') || q.get('lat').trim() === '' || q.get('lng').trim() === '') {
+        throw new core.EnergyGridError('lat and lng are required');
+      }
       const results = core.chargersNear(q.get('lat'), q.get('lng'), { radiusKm: q.has('radiusKm') ? Number(q.get('radiusKm')) : 25, minKw: q.has('minKw') ? Number(q.get('minKw')) : 50 });
       return { body: { count: results.length, results } };
     }
@@ -75,10 +79,10 @@ export function createApp({ rateLimit = { limit: 60, windowMs: 60_000 }, fetchIm
     const send = (status, body, extra = {}) => {
       const data = JSON.stringify(body);
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'x-content-type-options': 'nosniff', ...extra });
-      res.end(data);
+      res.end(req.method === 'HEAD' ? undefined : data);
     };
     try {
-      if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, OPTIONS' }); return res.end(); }
+      if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, HEAD, OPTIONS', 'access-control-allow-headers': 'content-type, if-none-match' }); return res.end(); }
       if (req.method !== 'GET' && req.method !== 'HEAD') return send(405, { error: 'method_not_allowed' }, { allow: 'GET, HEAD, OPTIONS' });
       const fwd = trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '';
       const rl = limiter.check(fwd || req.socket.remoteAddress || '');
@@ -100,7 +104,15 @@ export function createApp({ rateLimit = { limit: 60, windowMs: 60_000 }, fetchIm
   });
 }
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
-  const port = Number(process.env.PORT || 8787);
-  createApp({ trustProxy: process.env.TRUST_PROXY === '1' }).listen(port, process.env.HOST || '127.0.0.1', () => console.log(`open-energy-grid listening on :${port}`));
+const isMain = (() => {
+  if (!process.argv[1]) return false;
+  try { return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href; }
+  catch { return false; }
+})();
+
+if (isMain) {
+  const port = Number(process.env.PORT ?? 8787);
+  const host = process.env.HOST || '127.0.0.1';
+  const srv = createApp({ trustProxy: process.env.TRUST_PROXY === '1' });
+  srv.listen(port, host, () => console.log(`open-energy-grid listening on http://${host}:${srv.address().port}`));
 }

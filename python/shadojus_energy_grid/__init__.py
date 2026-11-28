@@ -1,10 +1,15 @@
 """shadojus-energy-grid — zero-dependency Python stdlib core."""
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence
+import re
+import time
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+import urllib.parse
+import urllib.request
 
 __version__ = "0.1.0"
 
@@ -39,8 +44,54 @@ EMISSION_FACTORS: Dict[str, int] = {
 }
 
 MODES = ("greenest", "cheapest", "balanced")
+ALLOWED_HOSTS = ("api.energy-charts.info", "www.smard.de")
+LIVE_CACHE_TTL_SEC = 300.0
+
+ZONE_ALIASES: Dict[str, str] = {
+    "DE-LU": "DE",
+    "AT": "AT",
+    "CH": "CH",
+    "FR": "FR",
+    "NL": "NL",
+    "ES": "ES",
+    "PL": "PL",
+    "NO1": "NO",
+    "NO2": "NO",
+    "NO3": "NO",
+    "NO4": "NO",
+    "NO5": "NO",
+    "DK1": "DK",
+    "DK2": "DK",
+    "SE1": "SE",
+    "SE2": "SE",
+    "SE3": "SE",
+    "SE4": "SE",
+}
+
+SMARD_FILTERS: Dict[int, str] = {
+    1223: "coalMw",
+    1225: "windOffshoreMw",
+    4067: "windOnshoreMw",
+    4068: "solarMw",
+    4069: "coalMw",
+    1226: "hydroMw",
+    4066: "biomassMw",
+    4071: "gasMw",
+}
+
+_EC_PATTERNS = (
+    (re.compile(r"^solar", re.I), "solarMw"),
+    (re.compile(r"wind offshore", re.I), "windOffshoreMw"),
+    (re.compile(r"wind onshore", re.I), "windOnshoreMw"),
+    (re.compile(r"^hydro (run|water)|^hydro$", re.I), "hydroMw"),
+    (re.compile(r"biomass", re.I), "biomassMw"),
+    (re.compile(r"nuclear", re.I), "nuclearMw"),
+    (re.compile(r"fossil gas", re.I), "gasMw"),
+    (re.compile(r"hard coal|brown coal|lignite", re.I), "coalMw"),
+)
 
 _SEED_CACHE: Optional[Dict[str, Any]] = None
+_LIVE_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 
 
 def load_seed() -> Dict[str, Any]:
@@ -48,25 +99,54 @@ def load_seed() -> Dict[str, Any]:
     global _SEED_CACHE
     if _SEED_CACHE is None:
         seed_path = Path(__file__).resolve().parent / "seed.json"
-        with seed_path.open("r", encoding="utf-8") as fh:
-            _SEED_CACHE = json.load(fh)
+        if seed_path.exists():
+            with seed_path.open("r", encoding="utf-8") as fh:
+                _SEED_CACHE = json.load(fh)
+        else:
+            import importlib.resources as resources
+
+            _SEED_CACHE = json.loads(resources.read_text("shadojus_energy_grid", "seed.json"))
     return _SEED_CACHE
 
 
-def resolve_country(country_or_zone: str) -> str:
-    """Resolve an ISO country code (e.g. 'DE') or bidding zone (e.g. 'DE-LU') to a country code."""
+def resolve_zone(country_or_zone: str) -> Tuple[str, str]:
+    """Resolve an ISO country code or bidding zone (including NO1..NO5, DK1..DK2, SE1..SE4) to (country, zone)."""
     if not isinstance(country_or_zone, str) or not country_or_zone.strip():
         raise ValueError("country/zone must be a non-empty string")
     seed = load_seed()
     key = country_or_zone.strip().upper()
     countries = seed["countries"]
     if key in countries:
-        return key
+        return key, str(countries[key]["zone"])
+    if key in ZONE_ALIASES:
+        return ZONE_ALIASES[key], key
     for cc, meta in countries.items():
         if str(meta.get("zone", "")).upper() == key:
-            return cc
+            return cc, str(meta["zone"])
     supported = ", ".join(countries.keys())
     raise ValueError(f"unknown country/zone '{country_or_zone}'. Supported: {supported}")
+
+
+def resolve_country(country_or_zone: str) -> str:
+    """Resolve an ISO country code (e.g. 'DE') or bidding zone (e.g. 'DE-LU', 'NO1') to a country code."""
+    return resolve_zone(country_or_zone)[0]
+
+
+def assert_allowed_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_HOSTS:
+        raise ValueError(f"host not allowlisted: {parsed.hostname}")
+    return url
+
+
+def _fetch_json(url: str, timeout_sec: float = 15.0) -> Any:
+    safe = assert_allowed_url(url)
+    req = urllib.request.Request(
+        safe,
+        headers={"Accept": "application/json", "User-Agent": f"shadojus-energy-grid/{__version__}"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def summarize(mix: Dict[str, Any]) -> Dict[str, Any]:
@@ -90,11 +170,114 @@ def _price_stats(values: Sequence[float]) -> Dict[str, float]:
     }
 
 
-def get_grid_mix(country: str, hour: Optional[int] = None) -> Dict[str, Any]:
-    """Return the power grid generation mix for a country using the current UTC hour (or explicit hour 0..23)."""
-    cc = resolve_country(country)
+def _fetch_smard_mix(region: str, timeout_sec: float = 8.0) -> Tuple[Dict[str, int], int]:
+    first_filter = next(iter(SMARD_FILTERS))
+    idx = _fetch_json(f"https://www.smard.de/app/chart_data/{first_filter}/{region}/index_hour.json", timeout_sec)
+    stamps = idx.get("timestamps") or []
+    if not stamps:
+        raise ValueError("SMARD index empty")
+    last = stamps[-1]
+
+    def _one(item: Tuple[int, str]) -> Tuple[str, int, float]:
+        flt, key = item
+        data = _fetch_json(
+            f"https://www.smard.de/app/chart_data/{flt}/{region}/{flt}_{region}_hour_{last}.json",
+            timeout_sec,
+        )
+        pts = [p for p in (data.get("series") or []) if isinstance(p, list) and len(p) >= 2 and isinstance(p[1], (int, float))]
+        if not pts:
+            raise ValueError(f"SMARD series empty for {flt}")
+        ms, val = pts[-1][0], pts[-1][1]
+        return key, int(ms // 1000), float(val)
+
+    mix: Dict[str, int] = {k: 0 for k in SOURCE_KEYS}
+    max_ts = 0
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for key, ts, val in pool.map(_one, list(SMARD_FILTERS.items())):
+            mix[key] += max(0, int(round(val)))
+            max_ts = max(max_ts, ts)
+    return mix, max_ts
+
+
+def get_grid_mix(
+    country: str,
+    hour: Optional[int] = None,
+    *,
+    live: bool = False,
+    timeout_sec: float = 15.0,
+) -> Dict[str, Any]:
+    """Return the power grid generation mix for a country using live telemetry or the offline seed."""
+    cc, zone = resolve_zone(country)
     seed = load_seed()
-    meta = seed["countries"][cc]
+    live_error: Optional[str] = None
+
+    if live:
+        cache_key = f"grid:{cc}:{zone}"
+        cached = _LIVE_CACHE.get(cache_key)
+        if cached and time.time() - cached[0] < LIVE_CACHE_TTL_SEC:
+            return dict(cached[1])
+        errors: List[str] = []
+        try:
+            payload = _fetch_json(f"https://api.energy-charts.info/public_power?country={cc.lower()}", timeout_sec)
+            times = payload.get("unix_seconds") or []
+            ptypes = payload.get("production_types") or []
+            rows = []
+            for idx, ts in enumerate(times):
+                row: Dict[str, Any] = {"ts": ts, **{k: 0.0 for k in SOURCE_KEYS}}
+                for pt in ptypes:
+                    name = str(pt.get("name", ""))
+                    data = pt.get("data") or []
+                    val = data[idx] if idx < len(data) else None
+                    if isinstance(val, (int, float)) and val > 0:
+                        for rx, target_key in _EC_PATTERNS:
+                            if rx.search(name):
+                                row[target_key] += float(val)
+                                break
+                rows.append(row)
+            chosen = next((r for r in reversed(rows) if any(r[k] > 0 for k in SOURCE_KEYS)), None)
+            if chosen:
+                mix_live = {k: int(round(chosen[k])) for k in SOURCE_KEYS}
+                out_live = {
+                    "country": cc,
+                    "zone": zone,
+                    "source": "energy-charts",
+                    "live": True,
+                    "isLive": True,
+                    "fallback": False,
+                    "timestamp": datetime.fromtimestamp(chosen["ts"], tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                    **summarize(mix_live),
+                    **mix_live,
+                    "license": "CC BY 4.0",
+                    "attribution": "Fraunhofer ISE, energy-charts.info",
+                }
+                _LIVE_CACHE[cache_key] = (time.time(), out_live)
+                return out_live
+            errors.append(f"energy-charts returned no non-zero rows for {cc}")
+        except Exception as exc:
+            errors.append(f"energy-charts ({cc}): {exc}")
+
+        if cc in ("DE", "AT"):
+            try:
+                mix_smard, ts_smard = _fetch_smard_mix(cc, min(timeout_sec, 8.0))
+                out_smard = {
+                    "country": cc,
+                    "zone": zone,
+                    "source": "smard",
+                    "live": True,
+                    "isLive": True,
+                    "fallback": False,
+                    "timestamp": datetime.fromtimestamp(ts_smard, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                    **summarize(mix_smard),
+                    **mix_smard,
+                    "license": "CC BY 4.0",
+                    "attribution": "Bundesnetzagentur | SMARD.de",
+                }
+                _LIVE_CACHE[cache_key] = (time.time(), out_smard)
+                return out_smard
+            except Exception as exc:
+                errors.append(f"smard ({cc}): {exc}")
+
+        live_error = "; ".join(errors) or f"live public_power unavailable for {cc}"
 
     if hour is None:
         h = datetime.now(timezone.utc).hour
@@ -108,9 +291,12 @@ def get_grid_mix(country: str, hour: Optional[int] = None) -> Dict[str, Any]:
     summary = summarize(mix)
     result: Dict[str, Any] = {
         "country": cc,
-        "zone": meta["zone"],
+        "zone": zone,
         "source": "seed",
         "live": False,
+        "isLive": False,
+        "fallback": bool(live),
+        **({"liveError": live_error} if live and live_error else {}),
         "hour": h,
         **summary,
         **mix,
@@ -119,11 +305,61 @@ def get_grid_mix(country: str, hour: Optional[int] = None) -> Dict[str, Any]:
     return result
 
 
-def get_spot_prices(zone_or_country: str) -> Dict[str, Any]:
-    """Return the 24h day-ahead spot prices (EUR/MWh) for a bidding zone or country code."""
-    cc = resolve_country(zone_or_country)
+def get_spot_prices(
+    zone_or_country: str,
+    *,
+    live: bool = False,
+    timeout_sec: float = 15.0,
+) -> Dict[str, Any]:
+    """Return day-ahead spot prices (EUR/MWh) for a bidding zone or country code."""
+    cc, zone = resolve_zone(zone_or_country)
     seed = load_seed()
-    zone = seed["countries"][cc]["zone"]
+    live_error: Optional[str] = None
+
+    if live:
+        cache_key = f"price:{zone}"
+        cached = _LIVE_CACHE.get(cache_key)
+        if cached and time.time() - cached[0] < LIVE_CACHE_TTL_SEC:
+            return dict(cached[1])
+        try:
+            payload = _fetch_json(
+                f"https://api.energy-charts.info/price?bzn={urllib.parse.quote(zone)}",
+                timeout_sec,
+            )
+            times = payload.get("unix_seconds") or []
+            prices_raw = payload.get("price") or []
+            pts = [
+                (ts, float(p))
+                for ts, p in zip(times, prices_raw)
+                if isinstance(p, (int, float)) and not isinstance(p, bool)
+            ]
+            if pts:
+                last = pts[-96:]
+                out_live = {
+                    "zone": zone,
+                    "country": cc,
+                    "unit": "EUR/MWh",
+                    "source": "energy-charts",
+                    "live": True,
+                    "isLive": True,
+                    "fallback": False,
+                    "license": "CC BY 4.0",
+                    "attribution": "Fraunhofer ISE, energy-charts.info",
+                    "hours": [
+                        {
+                            "timestamp": datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+                            "priceEurMwh": p,
+                        }
+                        for ts, p in last
+                    ],
+                    **_price_stats([p for _, p in last]),
+                }
+                _LIVE_CACHE[cache_key] = (time.time(), out_live)
+                return out_live
+            live_error = f"energy-charts returned empty price series for bzn={zone}"
+        except Exception as exc:
+            live_error = f"energy-charts price (bzn={zone}): {exc}"
+
     hours = [
         {"hour": e["hour"], "priceEurMwh": e["priceEurMwh"]}
         for e in seed["hourly"][cc]
@@ -135,6 +371,9 @@ def get_spot_prices(zone_or_country: str) -> Dict[str, Any]:
         "unit": "EUR/MWh",
         "source": "seed",
         "live": False,
+        "isLive": False,
+        "fallback": bool(live),
+        **({"liveError": live_error} if live and live_error else {}),
         "license": "CC0-1.0 (synthetic)",
         "hours": hours,
         **stats,
@@ -269,7 +508,10 @@ __all__ = [
     "SOURCE_KEYS",
     "EMISSION_FACTORS",
     "MODES",
+    "ALLOWED_HOSTS",
+    "ZONE_ALIASES",
     "load_seed",
+    "resolve_zone",
     "resolve_country",
     "summarize",
     "get_grid_mix",

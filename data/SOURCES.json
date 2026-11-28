@@ -6,10 +6,11 @@
       "name": "Fraunhofer ISE Energy-Charts Public API",
       "homepage": "https://www.energy-charts.info",
       "baseUrl": "https://api.energy-charts.info",
-      "endpoints": ["/public_power?country={cc}", "/price?bidding_zone={zone}", "/signal?country={cc}"],
+      "endpoints": ["/public_power?country={cc}", "/price?bzn={bzn}"],
+      "liveSupported": true,
       "license": "CC BY 4.0",
       "attribution": "Bundesnetzagentur | SMARD.de / Fraunhofer ISE, energy-charts.info, CC BY 4.0",
-      "provides": ["generation mix", "day-ahead spot prices", "renewable share signal"]
+      "provides": ["generation mix (DE, AT, CH, FR, NO, SE, NL, ES, PL)", "day-ahead spot prices (DE-LU, AT, CH, FR, NO1..NO5, SE1..SE4, DK1..DK2, NL, ES, PL)"]
     },
     {
       "id": "smard",
@@ -17,37 +18,41 @@
       "homepage": "https://www.smard.de",
       "baseUrl": "https://www.smard.de/app/chart_data",
       "endpoints": ["/{filter}/{region}/index_hour.json", "/{filter}/{region}/{filter}_{region}_hour_{timestamp}.json"],
+      "liveSupported": true,
       "license": "CC BY 4.0",
       "attribution": "Bundesnetzagentur | SMARD.de, CC BY 4.0",
-      "provides": ["DE generation by source (hourly)"]
+      "provides": ["DE/AT generation by source (parallel hourly fallback)"]
     },
     {
       "id": "bnetza-ladesaeulen",
-      "name": "BNetzA Ladesäulenregister",
+      "name": "BNetzA Ladesäulenregister (offline CSV parser)",
       "homepage": "https://www.bundesnetzagentur.de/ladesaeulenkarte",
-      "baseUrl": "https://www.bundesnetzagentur.de",
+      "liveSupported": false,
+      "mode": "offline-parser",
       "license": "CC BY 4.0",
       "attribution": "Bundesnetzagentur, Ladesäulenregister, CC BY 4.0",
-      "provides": ["DE public charging points (CSV schema parser)"]
+      "provides": ["offline CSV schema parser (parseBnetzaCsv)"]
     },
     {
       "id": "openchargemap",
-      "name": "OpenChargeMap",
+      "name": "OpenChargeMap (offline JSON parser)",
       "homepage": "https://openchargemap.org",
-      "baseUrl": "https://api.openchargemap.io",
-      "endpoints": ["/v3/poi?latitude={lat}&longitude={lng}&distance={km}"],
-      "license": "CC BY 4.0 (data), API key required",
+      "liveSupported": false,
+      "mode": "offline-parser",
+      "license": "CC BY 4.0",
       "attribution": "OpenChargeMap.org contributors, CC BY 4.0",
-      "provides": ["EU public charging POIs (schema parser)"]
+      "provides": ["offline POI JSON schema parser (parseOpenChargeMap)"]
     },
     {
       "id": "seed",
-      "name": "Bundled synthetic seed",
+      "name": "Bundled synthetic seed & curated EV fast-charging hubs",
+      "liveSupported": false,
+      "mode": "offline-seed",
       "license": "CC0-1.0",
-      "attribution": "open-energy-grid illustrative profiles (not measurements)",
-      "provides": ["offline fallback: 10 countries x 24h curves, 80 fast-charging hubs"]
+      "attribution": "open-energy-grid illustrative grid profiles & curated offline European EV fast-charging hub dataset",
+      "provides": ["offline fallback: 10 countries x 24h curves, 80 curated offline EV fast-charging hubs"]
     }
   ],
-  "allowlist": ["api.energy-charts.info", "www.smard.de", "api.openchargemap.io", "www.bundesnetzagentur.de"],
+  "allowlist": ["api.energy-charts.info", "www.smard.de"],
   "emissionFactorsGPerKwh": { "solar": 41, "windOnshore": 11, "windOffshore": 12, "hydro": 24, "biomass": 230, "nuclear": 12, "gas": 490, "coal": 820, "basis": "IPCC AR5 lifecycle medians" }
 }

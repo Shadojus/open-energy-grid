@@ -139,9 +139,9 @@
     }
   }
 
-  // Load local seed fallback (tries ../data/seed.json then ./seed.json)
+  // Load local self-contained seed first (./seed.json), falling back to ../data/seed.json
   async function loadSeedData() {
-    const candidates = ['../data/seed.json', './seed.json'];
+    const candidates = ['./seed.json', '../data/seed.json'];
     let lastErr = null;
     for (const url of candidates) {
       try {
@@ -281,17 +281,48 @@
     return { hourly, timestamp: new Date(maxTs * 1000) };
   }
 
+  // api.energy-charts.info restricts Browser CORS to https://www.api.energy-charts.info.
+  // Only attempt browser live fetch when an explicit local API server (?api=http://127.0.0.1:8787)
+  // or same-origin /v1 endpoint is configured; otherwise render ./seed.json cleanly with zero CORS errors.
   async function tryFetchLiveDE() {
+    const params = typeof location !== 'undefined' ? new URLSearchParams(location.search) : null;
+    const apiBase = params ? params.get('api') : null;
+    if (!apiBase) {
+      state.liveDE = null;
+      return false;
+    }
+    const base = apiBase.replace(/\/+$/, '');
+    const bzn = 'DE-LU';
     try {
-      const [powerRes, priceRes] = await Promise.allSettled([
-        fetchJsonWithTimeout('https://api.energy-charts.info/public_power?country=de', 4500),
-        fetchJsonWithTimeout('https://api.energy-charts.info/price?bidding_zone=DE-LU', 4500),
+      const [gridRes, priceRes] = await Promise.allSettled([
+        fetchJsonWithTimeout(`${base}/v1/grid/DE?live=true`, 900),
+        fetchJsonWithTimeout(`${base}/v1/prices/${encodeURIComponent(bzn)}?live=true`, 900),
       ]);
-      if (powerRes.status !== 'fulfilled') throw powerRes.reason;
-      const priceData = priceRes.status === 'fulfilled' ? priceRes.value : null;
-      const parsed = parseEnergyChartsLive(powerRes.value, priceData, state.seed?.hourly?.DE);
-      state.liveDE = parsed.hourly;
-      state.liveTimestamp = parsed.timestamp;
+      if (gridRes.status !== 'fulfilled' || !gridRes.value || !gridRes.value.isLive) {
+        state.liveDE = null;
+        return false;
+      }
+      const g = gridRes.value;
+      const p = priceRes.status === 'fulfilled' && priceRes.value?.isLive ? priceRes.value : null;
+      const baseCurve = (state.seed?.hourly?.DE || []).map((row) => ({ ...row }));
+      if (p && Array.isArray(p.hours)) {
+        for (const item of p.hours.slice(-24)) {
+          const h = item.timestamp ? new Date(item.timestamp).getUTCHours() : item.hour;
+          if (Number.isInteger(h) && baseCurve[h] && Number.isFinite(item.priceEurMwh)) {
+            baseCurve[h].priceEurMwh = item.priceEurMwh;
+          }
+        }
+      }
+      const curH = g.timestamp ? new Date(g.timestamp).getUTCHours() : new Date().getUTCHours();
+      if (baseCurve[curH]) {
+        for (const s of SOURCES) {
+          if (Number.isFinite(g[s.key])) baseCurve[curH][s.key] = g[s.key];
+        }
+        baseCurve[curH].renewableSharePct = g.renewableSharePct;
+        baseCurve[curH].co2IntensityGPerKwh = g.co2IntensityGPerKwh;
+      }
+      state.liveDE = baseCurve;
+      state.liveTimestamp = g.timestamp ? new Date(g.timestamp) : new Date();
       return true;
     } catch {
       state.liveDE = null;
@@ -408,9 +439,9 @@
       $('footer-status').textContent = `SOURCE: LIVE ENERGY-CHARTS API (${state.country})`;
     } else {
       badge.classList.add('seed');
-      badgeText.textContent = 'SEED';
-      badge.title = 'Offline synthetic seed profile (data/seed.json)';
-      $('footer-status').textContent = `SOURCE: OFFLINE SEED FALLBACK (${state.country})`;
+      badgeText.textContent = 'SEED CURVE';
+      badge.title = 'SEED CURVE (USE CLI/MCP FOR LIVE FRAUNHOFER API — CORS RESTRICTED)';
+      $('footer-status').textContent = `SEED CURVE (USE CLI/MCP FOR LIVE FRAUNHOFER API — CORS RESTRICTED) · ${state.country}`;
     }
 
     // Sync active button state
