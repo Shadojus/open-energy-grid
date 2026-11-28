@@ -1,0 +1,106 @@
+import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { isIPv6 } from 'node:net';
+import * as core from './index.mjs';
+
+const VERSION = '0.1.0';
+
+/** Rate-limit key: IPv4 as-is, IPv6 collapsed to its /64. */
+export function rateKey(ip = '') {
+  ip = ip.replace(/^::ffff:/i, '');
+  if (!isIPv6(ip)) return ip;
+  let [head, tail = ''] = ip.split('::');
+  const h = head ? head.split(':') : [], t = tail ? tail.split(':') : [];
+  const full = [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
+  return full.slice(0, 4).map((x) => x.toLowerCase().replace(/^0+(?=.)/, '')).join(':') + '::/64';
+}
+
+export class RateLimiter {
+  constructor({ limit = 60, windowMs = 60_000, now = Date.now } = {}) { Object.assign(this, { limit, windowMs, now }); this.hits = new Map(); }
+  check(ip) {
+    const key = rateKey(ip), t = this.now();
+    let e = this.hits.get(key);
+    if (!e || t >= e.reset) { e = { count: 0, reset: t + this.windowMs }; this.hits.set(key, e); }
+    e.count++;
+    if (this.hits.size > 10_000) for (const [k, v] of this.hits) if (t >= v.reset) this.hits.delete(k);
+    return { allowed: e.count <= this.limit, remaining: Math.max(0, this.limit - e.count), retryAfterSec: Math.ceil((e.reset - t) / 1000), key };
+  }
+}
+
+export function openapi() {
+  const q = (name, schema, required = false, description = '') => ({ name, in: 'query', required, schema, description });
+  const p = (name) => ({ name, in: 'path', required: true, schema: { type: 'string' } });
+  const ok = (description) => ({ '200': { description, content: { 'application/json': { schema: { type: 'object' } } } }, '400': { description: 'Bad request' }, '404': { description: 'Not found' }, '429': { description: 'Rate limited' } });
+  return {
+    openapi: '3.1.0',
+    info: { title: 'open-energy-grid', version: VERSION, description: 'Grid generation mix, CO2 intensity, day-ahead prices and EV fast chargers. Data: Fraunhofer ISE Energy-Charts / SMARD (CC BY 4.0), seed fallback.', license: { name: 'MIT', identifier: 'MIT' } },
+    paths: {
+      '/health': { get: { summary: 'Liveness', responses: ok('OK') } },
+      '/openapi.json': { get: { summary: 'This document', responses: ok('OpenAPI 3.1.0') } },
+      '/v1/grid/{country}': { get: { summary: 'Generation mix + CO2 intensity', parameters: [p('country'), q('live', { type: 'boolean' })], responses: ok('Grid mix') } },
+      '/v1/prices/{zone}': { get: { summary: 'Day-ahead spot prices (EUR/MWh)', parameters: [p('zone'), q('live', { type: 'boolean' })], responses: ok('Prices') } },
+      '/v1/optimal-window': { get: { summary: 'Smart-charging window', parameters: [q('country', { type: 'string' }, true), q('durationHours', { type: 'integer', minimum: 1, maximum: 24, default: 3 }), q('mode', { enum: ['greenest', 'cheapest', 'balanced'], default: 'greenest' })], responses: ok('Window') } },
+      '/v1/chargers/near': { get: { summary: 'Public fast chargers near a point', parameters: [q('lat', { type: 'number' }, true), q('lng', { type: 'number' }, true), q('radiusKm', { type: 'number', default: 25 }), q('minKw', { type: 'number', default: 50 })], responses: ok('Chargers') } },
+      '/v1/sources': { get: { summary: 'Data sources and licenses', responses: ok('Sources') } },
+    },
+  };
+}
+
+export function createApp({ rateLimit = { limit: 60, windowMs: 60_000 }, fetchImpl, trustProxy = false } = {}) {
+  const limiter = new RateLimiter(rateLimit);
+  const route = async (url) => {
+    const path = url.pathname.replace(/\/+$/, '') || '/';
+    const q = url.searchParams;
+    const live = q.get('live') === 'true' || q.get('live') === '1';
+    let m;
+    if (path === '/health') return { body: { status: 'ok', version: VERSION }, cache: false };
+    if (path === '/openapi.json') return { body: openapi() };
+    if (path === '/v1/sources') return { body: core.listSources() };
+    if ((m = path.match(/^\/v1\/grid\/([^/]+)$/))) return { body: await core.getGridMix(decodeURIComponent(m[1]), { live, fetchImpl }), cache: !live };
+    if ((m = path.match(/^\/v1\/prices\/([^/]+)$/))) return { body: await core.getSpotPrices(decodeURIComponent(m[1]), { live, fetchImpl }), cache: !live };
+    if (path === '/v1/optimal-window') {
+      if (!q.get('country')) throw new core.EnergyGridError('country is required');
+      return { body: core.optimalWindow(q.get('country'), { durationHours: q.has('durationHours') ? Number(q.get('durationHours')) : 3, mode: q.get('mode') || 'greenest' }) };
+    }
+    if (path === '/v1/chargers/near') {
+      if (!q.has('lat') || !q.has('lng')) throw new core.EnergyGridError('lat and lng are required');
+      const results = core.chargersNear(q.get('lat'), q.get('lng'), { radiusKm: q.has('radiusKm') ? Number(q.get('radiusKm')) : 25, minKw: q.has('minKw') ? Number(q.get('minKw')) : 50 });
+      return { body: { count: results.length, results } };
+    }
+    throw new core.EnergyGridError('not found', 'not_found', 404);
+  };
+
+  return createServer(async (req, res) => {
+    const send = (status, body, extra = {}) => {
+      const data = JSON.stringify(body);
+      res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', 'x-content-type-options': 'nosniff', ...extra });
+      res.end(data);
+    };
+    try {
+      if (req.method === 'OPTIONS') { res.writeHead(204, { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, OPTIONS' }); return res.end(); }
+      if (req.method !== 'GET' && req.method !== 'HEAD') return send(405, { error: 'method_not_allowed' }, { allow: 'GET, HEAD, OPTIONS' });
+      const fwd = trustProxy ? String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() : '';
+      const rl = limiter.check(fwd || req.socket.remoteAddress || '');
+      const rlh = { 'x-ratelimit-limit': String(limiter.limit), 'x-ratelimit-remaining': String(rl.remaining) };
+      if (!rl.allowed) return send(429, { error: 'rate_limited', retryAfterSec: rl.retryAfterSec }, { ...rlh, 'retry-after': String(rl.retryAfterSec) });
+      const { body, cache = true } = await route(new URL(req.url, 'http://localhost'));
+      const json = JSON.stringify(body);
+      const headers = { ...rlh };
+      if (cache) {
+        const etag = '"' + createHash('sha1').update(json).digest('base64url').slice(0, 27) + '"';
+        headers.etag = etag; headers['cache-control'] = 'public, max-age=60';
+        if (req.headers['if-none-match'] === etag) { res.writeHead(304, { 'access-control-allow-origin': '*', ...headers }); return res.end(); }
+      } else headers['cache-control'] = 'no-store';
+      send(200, body, headers);
+    } catch (e) {
+      if (e instanceof core.EnergyGridError) return send(e.status, { error: e.code, message: e.message });
+      send(500, { error: 'internal_error' });
+    }
+  });
+}
+
+if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
+  const port = Number(process.env.PORT || 8787);
+  createApp({ trustProxy: process.env.TRUST_PROXY === '1' }).listen(port, process.env.HOST || '127.0.0.1', () => console.log(`open-energy-grid listening on :${port}`));
+}

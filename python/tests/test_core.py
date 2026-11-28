@@ -1,0 +1,211 @@
+import datetime
+import pathlib
+import sys
+import unittest
+
+_PKG_ROOT = str(pathlib.Path(__file__).resolve().parents[1])
+if _PKG_ROOT not in sys.path:
+    sys.path.insert(0, _PKG_ROOT)
+
+from shadojus_energy_grid import (
+    SOURCE_KEYS,
+    chargers_near,
+    get_grid_mix,
+    get_spot_prices,
+    haversine_km,
+    list_countries,
+    load_seed,
+    optimal_window,
+    resolve_country,
+)
+
+
+class TestEnergyGridCore(unittest.TestCase):
+    def test_seed_integrity(self) -> None:
+        seed = load_seed()
+        self.assertEqual(len(seed["countries"]), 10)
+        self.assertEqual(len(seed["chargers"]), 80)
+        for cc in seed["countries"]:
+            self.assertEqual(len(seed["hourly"][cc]), 24)
+        self.assertEqual(len(list_countries()), 10)
+
+    def test_resolve_country_and_zone(self) -> None:
+        self.assertEqual(resolve_country("de"), "DE")
+        self.assertEqual(resolve_country("DE-LU"), "DE")
+        self.assertEqual(resolve_country("no2"), "NO")
+        self.assertEqual(resolve_country("SE3"), "SE")
+        with self.assertRaises(ValueError):
+            resolve_country("ZZ")
+        with self.assertRaises(ValueError):
+            resolve_country("")
+
+    def test_get_grid_mix_current_utc_hour(self) -> None:
+        utc_hour = datetime.datetime.now(datetime.timezone.utc).hour
+        res = get_grid_mix("DE")
+        expected_fields = {
+            "country",
+            "zone",
+            "renewableSharePct",
+            "co2IntensityGPerKwh",
+            "source",
+            "hour",
+            *SOURCE_KEYS,
+        }
+        self.assertTrue(expected_fields.issubset(res.keys()))
+        self.assertEqual(res["country"], "DE")
+        self.assertEqual(res["zone"], "DE-LU")
+        self.assertEqual(res["source"], "seed")
+        self.assertEqual(res["hour"], utc_hour)
+
+        seed_entry = load_seed()["hourly"]["DE"][utc_hour]
+        for k in SOURCE_KEYS:
+            self.assertEqual(res[k], seed_entry[k])
+
+    def test_get_grid_mix_explicit_hour_and_errors(self) -> None:
+        res = get_grid_mix("fr", hour=12)
+        self.assertEqual(res["country"], "FR")
+        self.assertEqual(res["hour"], 12)
+        self.assertEqual(res["source"], "seed")
+        self.assertGreater(res["nuclearMw"], 0)
+
+        with self.assertRaises(ValueError):
+            get_grid_mix("XX")
+        with self.assertRaises(ValueError):
+            get_grid_mix("DE", hour=-1)
+        with self.assertRaises(ValueError):
+            get_grid_mix("DE", hour=24)
+        with self.assertRaises(ValueError):
+            get_grid_mix("DE", hour=True)  # type: ignore[arg-type]
+
+    def test_get_spot_prices_by_country_and_zone(self) -> None:
+        by_country = get_spot_prices("DE")
+        by_zone = get_spot_prices("DE-LU")
+        self.assertEqual(by_country, by_zone)
+        self.assertEqual(by_country["zone"], "DE-LU")
+        self.assertEqual(by_country["unit"], "EUR/MWh")
+        self.assertEqual(len(by_country["hours"]), 24)
+        self.assertEqual([h["hour"] for h in by_country["hours"]], list(range(24)))
+        for h in by_country["hours"]:
+            self.assertIn("priceEurMwh", h)
+            self.assertIsInstance(h["priceEurMwh"], (int, float))
+
+        no_prices = get_spot_prices("NO2")
+        self.assertEqual(no_prices["zone"], "NO2")
+        self.assertEqual(no_prices["country"], "NO")
+
+        with self.assertRaises(ValueError):
+            get_spot_prices("UNKNOWN-ZONE")
+
+    def test_optimal_window_modes_on_seed(self) -> None:
+        for mode in ("greenest", "cheapest", "balanced"):
+            res = optimal_window("DE", duration_hours=3, mode=mode)
+            self.assertEqual(res["country"], "DE")
+            self.assertEqual(res["mode"], mode)
+            self.assertEqual(res["durationHours"], 3)
+            self.assertIn(res["startHour"], range(24))
+            self.assertEqual(res["endHour"], (res["startHour"] + 3) % 24)
+            self.assertEqual(len(res["hoursUtc"]), 3)
+            self.assertGreaterEqual(res["avgCo2GPerKwh"], 0)
+            self.assertIsInstance(res["avgPriceEurMwh"], float)
+
+        # Edge durations 1 and 24
+        one = optimal_window("NO", duration_hours=1, mode="cheapest")
+        self.assertEqual(one["durationHours"], 1)
+        self.assertEqual(len(one["hoursUtc"]), 1)
+
+        full = optimal_window("NO", duration_hours=24, mode="balanced")
+        self.assertEqual(full["durationHours"], 24)
+        self.assertEqual(full["startHour"], 0)
+        self.assertEqual(full["endHour"], 0)
+
+    def test_optimal_window_midnight_wrap_and_tiebreak(self) -> None:
+        # Lowest CO2 wraps across midnight: hours 22, 23, 0, 1
+        wrap_curve = [
+            {
+                "hour": h,
+                "co2IntensityGPerKwh": 50 if h in (22, 23, 0, 1) else 400,
+                "priceEurMwh": 100.0,
+            }
+            for h in range(24)
+        ]
+        res = optimal_window("DE", duration_hours=4, mode="greenest", curve=wrap_curve)
+        self.assertEqual(res["startHour"], 22)
+        self.assertEqual(res["endHour"], 2)
+        self.assertEqual(res["hoursUtc"], [22, 23, 0, 1])
+        self.assertEqual(res["avgCo2GPerKwh"], 50)
+
+        # Flat curve tie-break -> earliest startHour (0)
+        flat_curve = [
+            {"hour": h, "co2IntensityGPerKwh": 200, "priceEurMwh": 75.0}
+            for h in range(24)
+        ]
+        for mode in ("greenest", "cheapest", "balanced"):
+            tied = optimal_window("DE", duration_hours=3, mode=mode, curve=flat_curve)
+            self.assertEqual(tied["startHour"], 0)
+
+    def test_optimal_window_balanced_normalization(self) -> None:
+        # Hour 2: very green (0 CO2) but very expensive (100 EUR) -> norm 0.5*0 + 0.5*1 = 0.5
+        # Hour 5: very cheap (0 EUR) but very dirty (100 CO2) -> norm 0.5*1 + 0.5*0 = 0.5
+        # Hour 10: moderate (20 CO2, 20 EUR) -> norm 0.5*0.2 + 0.5*0.2 = 0.2 (wins balanced!)
+        curve = [
+            {"hour": h, "co2IntensityGPerKwh": 100, "priceEurMwh": 100.0}
+            for h in range(24)
+        ]
+        curve[2] = {"hour": 2, "co2IntensityGPerKwh": 0, "priceEurMwh": 100.0}
+        curve[5] = {"hour": 5, "co2IntensityGPerKwh": 100, "priceEurMwh": 0.0}
+        curve[10] = {"hour": 10, "co2IntensityGPerKwh": 20, "priceEurMwh": 20.0}
+
+        self.assertEqual(optimal_window("DE", 1, "greenest", curve=curve)["startHour"], 2)
+        self.assertEqual(optimal_window("DE", 1, "cheapest", curve=curve)["startHour"], 5)
+        self.assertEqual(optimal_window("DE", 1, "balanced", curve=curve)["startHour"], 10)
+
+    def test_optimal_window_validation(self) -> None:
+        with self.assertRaises(ValueError):
+            optimal_window("INVALID", 3, "greenest")
+        with self.assertRaises(ValueError):
+            optimal_window("DE", 3, "fastest")
+        with self.assertRaises(ValueError):
+            optimal_window("DE", 0, "greenest")
+        with self.assertRaises(ValueError):
+            optimal_window("DE", 25, "greenest")
+        with self.assertRaises(ValueError):
+            optimal_window("DE", True, "greenest")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            optimal_window("DE", 2.5, "greenest")  # type: ignore[arg-type]
+
+    def test_chargers_near(self) -> None:
+        # Query at first seed charger coordinates (Wilnsdorf Ost, 350 kW)
+        first = load_seed()["chargers"][0]
+        hits = chargers_near(first["lat"], first["lng"], radius_km=100, min_kw=50)
+        self.assertGreaterEqual(len(hits), 1)
+        self.assertEqual(hits[0]["id"], first["id"])
+        self.assertEqual(hits[0]["distanceKm"], 0.0)
+        for field in ("id", "name", "operator", "country", "lat", "lng", "maxKw", "connectors", "stalls"):
+            self.assertEqual(hits[0][field], first[field])
+
+        # Sorted ascending by distanceKm and within radius/min_kw
+        distances = [c["distanceKm"] for c in hits]
+        self.assertEqual(distances, sorted(distances))
+        for c in hits:
+            self.assertLessEqual(c["distanceKm"], 100)
+            self.assertGreaterEqual(c["maxKw"], 50)
+            expected_d = round(haversine_km(first["lat"], first["lng"], c["lat"], c["lng"]), 2)
+            self.assertEqual(c["distanceKm"], expected_d)
+
+        # High min_kw filter excludes lower-power chargers
+        ultra = chargers_near(first["lat"], first["lng"], radius_km=500, min_kw=350)
+        self.assertTrue(all(c["maxKw"] >= 350 for c in ultra))
+
+        # Validation errors
+        with self.assertRaises(ValueError):
+            chargers_near(95, 10)
+        with self.assertRaises(ValueError):
+            chargers_near(50, 200)
+        with self.assertRaises(ValueError):
+            chargers_near(50, 10, radius_km=0)
+        with self.assertRaises(ValueError):
+            chargers_near(50, 10, radius_km=-5)
+
+
+if __name__ == "__main__":
+    unittest.main()

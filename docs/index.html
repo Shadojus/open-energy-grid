@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Open Energy Grid — Dark-Instrument Telemetry &amp; 24h Smart-Charging Optimizer</title>
+  <meta name="description" content="European electricity generation mix, day-ahead price telemetry, CO2 intensity, 24h EV smart-charging optimizer, and fast-charger map.">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Instrument Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">OPEN-ENERGY-GRID // TELEMETRY</h1>
+          <div class="brand-sub" id="region-subtitle">DE · Germany · Bidding Zone DE-LU</div>
+        </div>
+      </div>
+
+      <div class="topbar-controls">
+        <nav class="country-bar" id="country-bar" aria-label="Country selector"></nav>
+        <select class="country-select-mobile" id="country-select-mobile" aria-label="Select country"></select>
+        <div class="status-badge loading" id="data-badge" title="Telemetry data source status">
+          <span class="led" aria-hidden="true"></span>
+          <span id="data-badge-text">SYNC</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- KPI Telemetry Strip -->
+    <section class="kpi-grid" aria-label="Grid Key Performance Indicators">
+      <article class="kpi-card" style="--kpi-accent: var(--accent-emerald);">
+        <div class="kpi-label">
+          <span>CO&#8322; Intensity</span>
+          <span id="kpi-co2-grade">--</span>
+        </div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="kpi-co2-val">--</span>
+          <span class="kpi-unit">g/kWh</span>
+        </div>
+        <div class="kpi-meta">
+          <span id="kpi-co2-range">MIN -- / MAX --</span>
+          <span id="kpi-co2-opt">OPT --</span>
+        </div>
+      </article>
+
+      <article class="kpi-card" style="--kpi-accent: var(--accent-cyan);">
+        <div class="kpi-label">
+          <span>Renewable Share</span>
+          <span>24H MEAN</span>
+        </div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="kpi-ren-val">--</span>
+          <span class="kpi-unit">%</span>
+        </div>
+        <div class="kpi-bar-track">
+          <div class="kpi-bar-fill" id="kpi-ren-bar" style="width: 0%; background: var(--accent-cyan);"></div>
+        </div>
+      </article>
+
+      <article class="kpi-card" style="--kpi-accent: var(--c-price);">
+        <div class="kpi-label">
+          <span>Spot Price</span>
+          <span id="kpi-zone-tag">DE-LU</span>
+        </div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="kpi-price-val">--</span>
+          <span class="kpi-unit">&euro;/MWh</span>
+        </div>
+        <div class="kpi-meta">
+          <span id="kpi-price-range">MIN -- / MAX --</span>
+          <span id="kpi-price-opt">OPT --</span>
+        </div>
+      </article>
+
+      <article class="kpi-card" style="--kpi-accent: var(--accent-amber);">
+        <div class="kpi-label">
+          <span>Grid Generation</span>
+          <span>24H LOAD</span>
+        </div>
+        <div class="kpi-value-row">
+          <span class="kpi-value" id="kpi-load-val">--</span>
+          <span class="kpi-unit">GW</span>
+        </div>
+        <div class="kpi-meta">
+          <span id="kpi-load-peak">PEAK -- GW</span>
+          <span id="kpi-load-hour">@ --:00</span>
+        </div>
+      </article>
+    </section>
+
+    <!-- Main Telemetry Chart + Smart-Charging Optimizer -->
+    <section class="main-grid">
+      <!-- 24h Generation Mix + Price Chart -->
+      <div class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">
+            <span>24h Generation Mix &amp; Day-Ahead Price</span>
+            <span class="panel-tag" id="chart-window-tag">OPTIMAL: --</span>
+          </h2>
+          <div class="panel-tag mono">LEFT: GW STACKED · RIGHT: &euro;/MWh</div>
+        </div>
+        <div class="panel-body">
+          <div class="chart-wrap" id="chart-wrap">
+            <svg class="chart-svg" id="mix-chart" viewBox="0 0 860 350" role="img" aria-label="24-hour electricity generation mix stacked area chart with price overlay"></svg>
+            <div class="chart-tooltip" id="chart-tooltip" aria-hidden="true"></div>
+          </div>
+          <div class="legend-grid" id="mix-legend"></div>
+        </div>
+      </div>
+
+      <!-- Smart-Charging Optimizer -->
+      <aside class="panel">
+        <div class="panel-header">
+          <h2 class="panel-title">Smart-Charging Optimizer</h2>
+          <span class="panel-tag">CONTIGUOUS 24H</span>
+        </div>
+        <div class="panel-body opt-controls">
+          <div class="control-group">
+            <div class="control-label-row">
+              <label for="duration-slider">Charge Duration</label>
+              <span class="control-readout" id="duration-readout">4h</span>
+            </div>
+            <input type="range" id="duration-slider" class="instrument-slider" min="1" max="8" step="1" value="4">
+            <div class="slider-ticks" aria-hidden="true">
+              <span>1h</span><span>2h</span><span>3h</span><span>4h</span><span>5h</span><span>6h</span><span>7h</span><span>8h</span>
+            </div>
+          </div>
+
+          <div class="control-group">
+            <div class="control-label-row">
+              <span>Optimization Mode</span>
+              <span class="mono" id="mode-formula" style="font-size:10px;color:var(--text-dim);">MIN MEAN CO&#8322;</span>
+            </div>
+            <div class="mode-tabs" id="mode-tabs" role="radiogroup" aria-label="Optimization mode">
+              <button type="button" class="mode-btn active" data-mode="greenest" role="radio" aria-checked="true">Greenest</button>
+              <button type="button" class="mode-btn" data-mode="cheapest" role="radio" aria-checked="false">Cheapest</button>
+              <button type="button" class="mode-btn" data-mode="balanced" role="radio" aria-checked="false">Balanced</button>
+            </div>
+          </div>
+
+          <div class="opt-result" id="opt-result">
+            <div class="opt-window-banner">
+              <div>
+                <div class="opt-window-label">Optimal Window</div>
+                <div class="opt-window-time" id="opt-window-time">--:00 &ndash; --:00</div>
+              </div>
+              <span class="panel-tag" id="opt-mode-badge">GREENEST</span>
+            </div>
+
+            <div class="opt-stats-grid">
+              <div class="opt-stat">
+                <div class="opt-stat-label">Window CO&#8322;</div>
+                <div class="opt-stat-val" id="opt-co2">-- g/kWh</div>
+                <div class="opt-stat-delta" id="opt-co2-delta">-- vs 24h</div>
+              </div>
+              <div class="opt-stat">
+                <div class="opt-stat-label">Window Price</div>
+                <div class="opt-stat-val" id="opt-price">-- &euro;/MWh</div>
+                <div class="opt-stat-delta" id="opt-price-delta">-- vs 24h</div>
+              </div>
+              <div class="opt-stat">
+                <div class="opt-stat-label">Renewables</div>
+                <div class="opt-stat-val" id="opt-ren">-- %</div>
+                <div class="opt-stat-delta" id="opt-ren-delta">-- vs 24h</div>
+              </div>
+              <div class="opt-stat">
+                <div class="opt-stat-label">50 kWh Session</div>
+                <div class="opt-stat-val" id="opt-session-cost">&euro;--</div>
+                <div class="opt-stat-delta" id="opt-session-co2">-- kg CO&#8322;</div>
+              </div>
+            </div>
+
+            <div class="score-strip-wrap">
+              <div class="control-label-row">
+                <span>24h Hourly Score Profile</span>
+                <span style="font-size:10px;color:var(--text-dim);">LOWER BAR = BETTER</span>
+              </div>
+              <div class="score-strip" id="score-strip"></div>
+              <div class="score-axis">
+                <span>00h</span><span>06h</span><span>12h</span><span>18h</span><span>23h</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- EV Fast-Charger Map Section -->
+    <section class="panel">
+      <div class="panel-header">
+        <h2 class="panel-title">
+          <span>European Fast-Charger Telemetry</span>
+          <span class="panel-tag" id="charger-count-tag">0 HUBS</span>
+        </h2>
+        <div class="map-controls">
+          <div class="kw-pills" id="kw-pills" aria-label="Minimum power filter">
+            <button type="button" class="kw-pill active" data-kw="0">All kW</button>
+            <button type="button" class="kw-pill" data-kw="150">&ge;150 kW</button>
+            <button type="button" class="kw-pill" data-kw="250">&ge;250 kW</button>
+            <button type="button" class="kw-pill" data-kw="300">&ge;300 kW</button>
+            <button type="button" class="kw-pill" data-kw="350">350 kW</button>
+          </div>
+          <label class="toggle-label">
+            <input type="checkbox" id="country-only-toggle">
+            <span>Selected country only</span>
+          </label>
+        </div>
+      </div>
+      <div class="panel-body">
+        <div class="map-grid">
+          <div class="map-svg-wrap">
+            <svg class="map-svg" id="charger-map" viewBox="0 0 720 440" role="img" aria-label="Equirectangular European EV fast-charger scatter map"></svg>
+            <div class="map-legend">
+              <div class="map-legend-items">
+                <span class="map-legend-item"><span class="dot-swatch" style="background:#22D3EE;"></span>350 kW</span>
+                <span class="map-legend-item"><span class="dot-swatch" style="background:#38BDF8;"></span>300 kW</span>
+                <span class="map-legend-item"><span class="dot-swatch" style="background:#F59E0B;"></span>250 kW</span>
+                <span class="map-legend-item"><span class="dot-swatch" style="background:#10B981;"></span>150&ndash;200 kW</span>
+              </div>
+              <span>PROJECTION: EQUIRECTANGULAR (34&deg;N&ndash;66&deg;N, 10&deg;W&ndash;26&deg;E)</span>
+            </div>
+          </div>
+
+          <div class="charger-side">
+            <div class="charger-detail-card" id="charger-detail">
+              <div class="cd-header">
+                <div class="cd-name">Select a charging hub</div>
+                <span class="cd-kw">-- kW</span>
+              </div>
+              <div class="cd-grid">
+                <span>Operator: <strong>--</strong></span>
+                <span>Country: <strong>--</strong></span>
+                <span>Stalls: <strong>--</strong></span>
+                <span>Connectors: <strong>--</strong></span>
+                <span>Coords: <strong>--</strong></span>
+                <span>Hours: <strong>--</strong></span>
+              </div>
+            </div>
+            <div class="charger-list" id="charger-list" aria-label="Filtered EV chargers"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Attribution Footer -->
+    <footer class="footer">
+      <div>
+        <strong>Attribution:</strong> Fraunhofer ISE Energy-Charts
+        (<a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noopener noreferrer">CC BY 4.0</a>)
+        &middot; Offline synthetic profiles &amp; curated EV hubs (<span class="mono">seed.json</span>).
+      </div>
+      <div class="mono" id="footer-status">OPEN-ENERGY-GRID // ZERO-DEPENDENCY INSTRUMENT</div>
+    </footer>
+  </div>
+
+  <script src="./app.js" defer></script>
+</body>
+</html>

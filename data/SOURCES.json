@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "sources": [
+    {
+      "id": "energy-charts",
+      "name": "Fraunhofer ISE Energy-Charts Public API",
+      "homepage": "https://www.energy-charts.info",
+      "baseUrl": "https://api.energy-charts.info",
+      "endpoints": ["/public_power?country={cc}", "/price?bidding_zone={zone}", "/signal?country={cc}"],
+      "license": "CC BY 4.0",
+      "attribution": "Bundesnetzagentur | SMARD.de / Fraunhofer ISE, energy-charts.info, CC BY 4.0",
+      "provides": ["generation mix", "day-ahead spot prices", "renewable share signal"]
+    },
+    {
+      "id": "smard",
+      "name": "SMARD - Bundesnetzagentur",
+      "homepage": "https://www.smard.de",
+      "baseUrl": "https://www.smard.de/app/chart_data",
+      "endpoints": ["/{filter}/{region}/index_hour.json", "/{filter}/{region}/{filter}_{region}_hour_{timestamp}.json"],
+      "license": "CC BY 4.0",
+      "attribution": "Bundesnetzagentur | SMARD.de, CC BY 4.0",
+      "provides": ["DE generation by source (hourly)"]
+    },
+    {
+      "id": "bnetza-ladesaeulen",
+      "name": "BNetzA Ladesäulenregister",
+      "homepage": "https://www.bundesnetzagentur.de/ladesaeulenkarte",
+      "baseUrl": "https://www.bundesnetzagentur.de",
+      "license": "CC BY 4.0",
+      "attribution": "Bundesnetzagentur, Ladesäulenregister, CC BY 4.0",
+      "provides": ["DE public charging points (CSV schema parser)"]
+    },
+    {
+      "id": "openchargemap",
+      "name": "OpenChargeMap",
+      "homepage": "https://openchargemap.org",
+      "baseUrl": "https://api.openchargemap.io",
+      "endpoints": ["/v3/poi?latitude={lat}&longitude={lng}&distance={km}"],
+      "license": "CC BY 4.0 (data), API key required",
+      "attribution": "OpenChargeMap.org contributors, CC BY 4.0",
+      "provides": ["EU public charging POIs (schema parser)"]
+    },
+    {
+      "id": "seed",
+      "name": "Bundled synthetic seed",
+      "license": "CC0-1.0",
+      "attribution": "open-energy-grid illustrative profiles (not measurements)",
+      "provides": ["offline fallback: 10 countries x 24h curves, 80 fast-charging hubs"]
+    }
+  ],
+  "allowlist": ["api.energy-charts.info", "www.smard.de", "api.openchargemap.io", "www.bundesnetzagentur.de"],
+  "emissionFactorsGPerKwh": { "solar": 41, "windOnshore": 11, "windOffshore": 12, "hydro": 24, "biomass": 230, "nuclear": 12, "gas": 490, "coal": 820, "basis": "IPCC AR5 lifecycle medians" }
+}

@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "shadojus-energy-grid"
+version = "0.1.0"
+description = "Zero-dependency power grid generation mix, CO2 intensity, day-ahead spot prices and public EV fast-charging hubs, with a smart-charging window optimizer."
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [{ name = "shadojus" }]
+keywords = ["energy", "grid", "co2", "spot-price", "ev-charging", "smart-charging"]
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["shadojus_energy_grid*"]
+
+[tool.setuptools.package-data]
+shadojus_energy_grid = ["seed.json"]
