@@ -1,5 +1,6 @@
 // @shadojus/open-energy-grid — zero-dependency core.
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { gunzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -418,3 +419,57 @@ export function chargersNear(lat, lng, { radiusKm = 25, minKw = 50, chargers } =
 
 export function listSources() { return sources(); }
 export function listCountries() { return Object.entries(seed().countries).map(([cc, c]) => ({ country: cc, name: c.name, zone: c.zone })); }
+
+// ---------- Worldwide OWID/Ember 214-country & 53 ENTSO-E + 14 UK Regional Catalog ----------
+export const ENTSOE_ZONES = Object.freeze([
+  'AL', 'AM', 'AT', 'AZ', 'BA', 'BE', 'BG', 'CH', 'CY', 'CZ', 'DE-LU', 'DK1', 'DK2',
+  'EE', 'ES', 'FI', 'FR', 'GE', 'GR', 'HR', 'HU', 'IE',
+  'IT-North', 'IT-Center-North', 'IT-Center-South', 'IT-South', 'IT-Sicily', 'IT-Sardinia',
+  'LT', 'LV', 'MD', 'ME', 'MK', 'NIE', 'NL', 'NO1', 'NO2', 'NO3', 'NO4', 'NO5',
+  'PL', 'PT', 'RO', 'RS', 'SE1', 'SE2', 'SE3', 'SE4', 'SI', 'SK', 'TR', 'UA', 'UK',
+]);
+
+export const UK_REGIONS = Object.freeze([
+  { zone: 'UK-R1', regionId: 1, name: 'North Scotland' },
+  { zone: 'UK-R2', regionId: 2, name: 'South Scotland' },
+  { zone: 'UK-R3', regionId: 3, name: 'North West England' },
+  { zone: 'UK-R4', regionId: 4, name: 'North East England' },
+  { zone: 'UK-R5', regionId: 5, name: 'Yorkshire' },
+  { zone: 'UK-R6', regionId: 6, name: 'North Wales & Merseyside' },
+  { zone: 'UK-R7', regionId: 7, name: 'South Wales' },
+  { zone: 'UK-R8', regionId: 8, name: 'West Midlands' },
+  { zone: 'UK-R9', regionId: 9, name: 'East Midlands' },
+  { zone: 'UK-R10', regionId: 10, name: 'East England' },
+  { zone: 'UK-R11', regionId: 11, name: 'South West England' },
+  { zone: 'UK-R12', regionId: 12, name: 'South England' },
+  { zone: 'UK-R13', regionId: 13, name: 'London' },
+  { zone: 'UK-R14', regionId: 14, name: 'South East England' },
+]);
+
+let _worldGrids = null;
+export function loadWorldGrids() {
+  if (!_worldGrids) {
+    const p = join(dataDir, 'world-grids.json.gz');
+    _worldGrids = existsSync(p) ? JSON.parse(gunzipSync(readFileSync(p)).toString('utf8')) : { count: 0, countries: [] };
+  }
+  return _worldGrids;
+}
+
+export function listWorldGrids({ continent = '', q = '' } = {}) {
+  const wg = loadWorldGrids();
+  const cf = String(continent || '').trim().toUpperCase();
+  const needle = String(q || '').trim().toLowerCase();
+  return (wg.countries || []).filter((c) => {
+    if (cf && cf !== 'ALL' && c.cont !== cf) return false;
+    if (needle && !`${c.c} ${c.iso3 || ''} ${c.en} ${c.de} ${c.city || ''}`.toLowerCase().includes(needle)) return false;
+    return true;
+  });
+}
+
+export function getWorldGrid(code) {
+  const k = String(code ?? '').trim().toUpperCase();
+  if (!k) return null;
+  const wg = loadWorldGrids();
+  return (wg.countries || []).find((c) => c.c === k || c.iso3 === k) || null;
+}
+

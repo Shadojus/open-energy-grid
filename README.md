@@ -2,6 +2,8 @@
 
 Zero-dependency European Power Grid Generation Mix, CO2 Intensity (`gCO2/kWh`), Day-Ahead Spot Prices (`€/MWh`), Smart-Charging Window Optimizer, and Public EV Fast-Charging Hubs.
 
+**Live Tool:** <https://open-energy-grid.shadojus.com> (part of [shadojus.com/open](https://shadojus.com/open)).
+
 - **Zero runtime dependencies** (Node `>= 22.5`, Python `>= 3.9` stdlib, static self-contained `docs/` UI)
 - **Live allowlisted HTTPS adapters** for [Fraunhofer ISE Energy-Charts](https://api.energy-charts.info) (`CC BY 4.0`, `/public_power?country={cc}` and `/price?bzn={bzn}`) and [SMARD Bundesnetzagentur](https://www.smard.de) (`CC BY 4.0`, parallel hourly fallback), with 15s timeout, 5-minute TTL cache, and explicit `{ isLive, fallback, liveError }` metadata
 - **Offline seed & curated EV hubs** with 10 European country profiles (`DE`, `AT`, `CH`, `FR`, `NO`, `SE`, `DK`, `NL`, `ES`, `PL` plus bidding-zone aliases `DE-LU`, `NO1`–`NO5`, `DK1`–`DK2`, `SE1`–`SE4`), 24h hourly mix & spot price curves, 80 curated offline public fast-charging hubs, and offline import parsers for **BNetzA Ladesäulenregister** CSV and **OpenChargeMap** JSON

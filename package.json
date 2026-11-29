@@ -7,7 +7,7 @@
   "types": "./src/index.d.ts",
   "exports": { ".": { "types": "./src/index.d.ts", "default": "./src/index.mjs" }, "./server": "./src/server.mjs", "./mcp": "./src/mcp.mjs" },
   "bin": { "oeg": "./src/cli.mjs", "open-energy-grid": "./src/cli.mjs", "open-energy-grid-mcp": "./src/mcp.mjs" },
-  "files": ["src", "data/seed.json", "data/SOURCES.json", "tools", "LICENSE", "README.md"],
+  "files": ["src", "data/seed.json", "data/world-grids.json.gz", "data/SOURCES.json", "tools", "LICENSE", "README.md"],
   "scripts": { "test": "node --test test/contract.test.mjs", "start": "node src/server.mjs", "build-data": "node tools/build-data.mjs" },
   "engines": { "node": ">=22.5" },
   "keywords": ["energy", "grid", "co2", "spot-price", "ev-charging", "smart-charging", "mcp", "energy-charts", "smard"],
