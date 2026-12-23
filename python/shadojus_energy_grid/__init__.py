@@ -85,10 +85,10 @@ _EC_PATTERNS = (
     (re.compile(r"wind offshore", re.I), "windOffshoreMw"),
     (re.compile(r"wind onshore", re.I), "windOnshoreMw"),
     (re.compile(r"^hydro (run|water)|^hydro$", re.I), "hydroMw"),
-    (re.compile(r"biomass", re.I), "biomassMw"),
+    (re.compile(r"biomass|geothermal|other renewables", re.I), "biomassMw"),
     (re.compile(r"nuclear", re.I), "nuclearMw"),
-    (re.compile(r"fossil gas", re.I), "gasMw"),
-    (re.compile(r"hard coal|brown coal|lignite", re.I), "coalMw"),
+    (re.compile(r"fossil gas|fossil coal-derived gas", re.I), "gasMw"),
+    (re.compile(r"hard coal|brown coal|lignite|peat", re.I), "coalMw"),
 )
 
 _SEED_CACHE: Optional[Dict[str, Any]] = None

@@ -225,8 +225,8 @@ export async function safeFetchJson(url, { fetchImpl = globalThis.fetch, timeout
 // ---------- parsers: Energy-Charts ----------
 const EC_MAP = [
   [/^solar/i, 'solarMw'], [/wind offshore/i, 'windOffshoreMw'], [/wind onshore/i, 'windOnshoreMw'],
-  [/^hydro (run|water)|^hydro$/i, 'hydroMw'], [/biomass/i, 'biomassMw'], [/nuclear/i, 'nuclearMw'],
-  [/fossil gas/i, 'gasMw'], [/hard coal|brown coal|lignite/i, 'coalMw'],
+  [/^hydro (run|water)|^hydro$/i, 'hydroMw'], [/biomass|geothermal|other renewables/i, 'biomassMw'], [/nuclear/i, 'nuclearMw'],
+  [/fossil gas|fossil coal-derived gas/i, 'gasMw'], [/hard coal|brown coal|lignite|peat/i, 'coalMw'],
 ];
 
 /** Parse /public_power response → [{ts, solarMw, ...}] (null values skipped, pumped storage ignored). */
