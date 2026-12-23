@@ -284,14 +284,25 @@
   // api.energy-charts.info restricts Browser CORS to https://www.api.energy-charts.info.
   // Only attempt browser live fetch when an explicit local API server (?api=http://127.0.0.1:8787)
   // or same-origin /v1 endpoint is configured; otherwise render ./seed.json cleanly with zero CORS errors.
+  // ?api= is attacker-controllable via a link: accept only this origin or a server on the visitor's own machine.
+  function trustedApiBase(raw) {
+    try {
+      const u = new URL(raw, location.href);
+      const local = u.protocol === 'http:' && (u.hostname === '127.0.0.1' || u.hostname === 'localhost');
+      if (u.username || u.password || (u.origin !== location.origin && !local)) return null;
+      return `${u.origin}${u.pathname}`.replace(/\/+$/, '');
+    } catch {
+      return null;
+    }
+  }
+
   async function tryFetchLiveDE() {
     const params = typeof location !== 'undefined' ? new URLSearchParams(location.search) : null;
-    const apiBase = params ? params.get('api') : null;
-    if (!apiBase) {
+    const base = params && params.get('api') ? trustedApiBase(params.get('api')) : null;
+    if (!base) {
       state.liveDE = null;
       return false;
     }
-    const base = apiBase.replace(/\/+$/, '');
     const bzn = 'DE-LU';
     try {
       const [gridRes, priceRes] = await Promise.allSettled([
@@ -318,8 +329,9 @@
         for (const s of SOURCES) {
           if (Number.isFinite(g[s.key])) baseCurve[curH][s.key] = g[s.key];
         }
-        baseCurve[curH].renewableSharePct = g.renewableSharePct;
-        baseCurve[curH].co2IntensityGPerKwh = g.co2IntensityGPerKwh;
+        // Numbers only: these values are rendered into markup.
+        if (Number.isFinite(g.renewableSharePct)) baseCurve[curH].renewableSharePct = g.renewableSharePct;
+        if (Number.isFinite(g.co2IntensityGPerKwh)) baseCurve[curH].co2IntensityGPerKwh = g.co2IntensityGPerKwh;
       }
       state.liveDE = baseCurve;
       state.liveTimestamp = g.timestamp ? new Date(g.timestamp) : new Date();

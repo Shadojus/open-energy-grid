@@ -225,6 +225,34 @@ class TestEnergyGridCore(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertIn('"distanceKm"', buf2.getvalue())
 
+    def test_fetch_stays_on_allowlist_and_is_bounded(self) -> None:
+        import io
+        import shadojus_energy_grid as pkg
+
+        for url in (
+            "http://api.energy-charts.info/x",
+            "https://api.energy-charts.info:8443/x",
+            "https://user:pw@api.energy-charts.info/x",
+            "https://evil.example/x",
+        ):
+            with self.assertRaises(ValueError):
+                pkg.assert_allowed_url(url)
+        self.assertEqual(pkg.assert_allowed_url("https://www.smard.de/x"), "https://www.smard.de/x")
+        self.assertIsNone(pkg._NoRedirect().redirect_request(None, None, 302, "", {}, "https://evil.example/"))
+        self.assertTrue(any(isinstance(h, pkg._NoRedirect) for h in pkg._OPENER.handlers))
+
+        class _Big:
+            def open(self, req, timeout=None):  # type: ignore[no-untyped-def]
+                return io.BytesIO(b" " * (pkg.MAX_UPSTREAM_BYTES + 1))
+
+        original = pkg._OPENER
+        pkg._OPENER = _Big()
+        try:
+            with self.assertRaisesRegex(ValueError, "too large"):
+                pkg._fetch_json("https://www.smard.de/x")
+        finally:
+            pkg._OPENER = original
+
 
 if __name__ == "__main__":
     unittest.main()

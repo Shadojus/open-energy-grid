@@ -9,6 +9,15 @@ Zero-dependency European Power Grid Generation Mix, CO2 Intensity (`gCO2/kWh`), 
 - **Offline seed & curated EV hubs** with 10 European country profiles (`DE`, `AT`, `CH`, `FR`, `NO`, `SE`, `DK`, `NL`, `ES`, `PL` plus bidding-zone aliases `DE-LU`, `NO1`–`NO5`, `DK1`–`DK2`, `SE1`–`SE4`), 24h hourly mix & spot price curves, 80 curated offline public fast-charging hubs, and offline import parsers for **BNetzA Ladesäulenregister** CSV and **OpenChargeMap** JSON
 - **Multiple surfaces**: ESM Library + TypeScript types, HTTP REST API (OpenAPI 3.1.0, ETag `304`, `HEAD`, IPv6 `/64` rate limiter), CLI (`oeg` / `open-energy-grid`), MCP (`2024-11-05` stdio), Python package + CLI (`shadojus-energy-grid`), SQLite builder (`node:sqlite`), and interactive dark-instrument dashboard (`docs/`)
 
+## Install
+
+This project is **not published on npm or PyPI**. Install only from this repository; a registry package with the same name is not ours.
+
+```bash
+npm install github:Shadojus/open-energy-grid
+pip install "git+https://github.com/Shadojus/open-energy-grid.git#subdirectory=python"
+```
+
 ## Quick Start (Node.js)
 
 ```js
@@ -56,6 +65,10 @@ print(get_spot_prices("NO1", live=True))
 print(optimal_window("DE", duration_hours=3, mode="balanced"))
 print(chargers_near(52.52, 13.405, radius_km=30, min_kw=150))
 ```
+
+## Security
+
+See [SECURITY.md](./SECURITY.md) for reporting, the design guarantees, and `TRUST_PROXY` when running the HTTP server behind a reverse proxy.
 
 ## Tests & SQLite Build
 

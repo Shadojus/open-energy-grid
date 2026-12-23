@@ -46,6 +46,7 @@ EMISSION_FACTORS: Dict[str, int] = {
 MODES = ("greenest", "cheapest", "balanced")
 ALLOWED_HOSTS = ("api.energy-charts.info", "www.smard.de")
 LIVE_CACHE_TTL_SEC = 300.0
+MAX_UPSTREAM_BYTES = 5 * 1024 * 1024
 
 ZONE_ALIASES: Dict[str, str] = {
     "DE-LU": "DE",
@@ -134,9 +135,20 @@ def resolve_country(country_or_zone: str) -> str:
 
 def assert_allowed_url(url: str) -> str:
     parsed = urllib.parse.urlparse(url)
-    if parsed.scheme != "https" or (parsed.hostname or "").lower() not in ALLOWED_HOSTS:
+    # netloc must be the bare host: no credentials, no port
+    if parsed.scheme != "https" or parsed.netloc.lower() not in ALLOWED_HOSTS:
         raise ValueError(f"host not allowlisted: {parsed.hostname}")
     return url
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse redirects: they would leave the host allowlist."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def _fetch_json(url: str, timeout_sec: float = 15.0) -> Any:
@@ -145,8 +157,11 @@ def _fetch_json(url: str, timeout_sec: float = 15.0) -> Any:
         safe,
         headers={"Accept": "application/json", "User-Agent": f"shadojus-energy-grid/{__version__}"},
     )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    with _OPENER.open(req, timeout=timeout_sec) as resp:
+        raw = resp.read(MAX_UPSTREAM_BYTES + 1)
+    if len(raw) > MAX_UPSTREAM_BYTES:
+        raise ValueError("upstream response too large")
+    return json.loads(raw.decode("utf-8"))
 
 
 def summarize(mix: Dict[str, Any]) -> Dict[str, Any]:
@@ -177,6 +192,9 @@ def _fetch_smard_mix(region: str, timeout_sec: float = 8.0) -> Tuple[Dict[str, i
     if not stamps:
         raise ValueError("SMARD index empty")
     last = stamps[-1]
+    # The stamp comes from upstream and becomes part of the next URL.
+    if type(last) is not int or last < 0:
+        raise ValueError("SMARD index malformed")
 
     def _one(item: Tuple[int, str]) -> Tuple[str, int, float]:
         flt, key = item

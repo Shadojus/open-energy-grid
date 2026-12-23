@@ -1,5 +1,6 @@
 // @shadojus/open-energy-grid — zero-dependency core.
-import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, mkdirSync, lstatSync, renameSync, rmSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -19,6 +20,10 @@ const RENEWABLE = ['solarMw', 'windOnshoreMw', 'windOffshoreMw', 'hydroMw', 'bio
 export const MODES = ['greenest', 'cheapest', 'balanced'];
 export const ALLOWED_HOSTS = new Set(['api.energy-charts.info', 'www.smard.de']);
 export const LIVE_CACHE_TTL_MS = 5 * 60 * 1000;
+/** A failed live lookup is remembered this long, so callers cannot turn us into an upstream flood. */
+export const LIVE_ERROR_TTL_MS = 30 * 1000;
+/** Hard cap for one upstream response body. */
+export const MAX_UPSTREAM_BYTES = 5 * 1024 * 1024;
 
 export const ZONE_ALIASES = Object.freeze({
   'DE-LU': 'DE',
@@ -34,22 +39,26 @@ export const ZONE_ALIASES = Object.freeze({
 });
 
 const _liveMemCache = new Map();
+const _liveErrCache = new Map();
+const _liveInFlight = new Map();
 
 export class EnergyGridError extends Error {
   constructor(message, code = 'bad_request', status = 400) { super(message); this.name = 'EnergyGridError'; this.code = code; this.status = status; }
 }
 
 // ---------- helpers ----------
+/** Caller input echoed in messages: control characters stripped, length capped. */
+export const printable = (v, max = 40) => String(v ?? '').replace(/[\p{C}\p{Zl}\p{Zp}]/gu, '').slice(0, max);
 const round = (n, d = 1) => { const f = 10 ** d; return Math.round(n * f) / f; };
 
 export function resolveZone(input) {
   const s = seed();
   const k = String(input ?? '').trim().toUpperCase();
-  if (!k) throw new EnergyGridError(`unknown country/zone '${input}'. Supported: ${Object.keys(s.countries).join(', ')}`, 'unknown_country', 404);
+  if (!k) throw new EnergyGridError(`unknown country/zone '${printable(input)}'. Supported: ${Object.keys(s.countries).join(', ')}`, 'unknown_country', 404);
   if (s.countries[k]) return { country: k, zone: s.countries[k].zone };
   if (ZONE_ALIASES[k]) return { country: ZONE_ALIASES[k], zone: k };
   for (const [cc, c] of Object.entries(s.countries)) if (c.zone.toUpperCase() === k) return { country: cc, zone: c.zone };
-  throw new EnergyGridError(`unknown country/zone '${input}'. Supported: ${Object.keys(s.countries).join(', ')}, NO1..NO5, DK1..DK2, SE1..SE4`, 'unknown_country', 404);
+  throw new EnergyGridError(`unknown country/zone '${printable(input)}'. Supported: ${Object.keys(s.countries).join(', ')}, NO1..NO5, DK1..DK2, SE1..SE4`, 'unknown_country', 404);
 }
 
 export function resolveCountry(input) {
@@ -58,15 +67,33 @@ export function resolveCountry(input) {
 
 export function clearLiveCache() {
   _liveMemCache.clear();
+  _liveErrCache.clear();
+}
+
+/** Private per-user cache directory (0700). Null when it is not exclusively ours, e.g. planted by another user. */
+function cacheDir() {
+  const uid = process.getuid?.();
+  const dir = join(tmpdir(), `open-energy-grid-${uid ?? 'user'}`);
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = lstatSync(dir);
+    if (!st.isDirectory()) return null;
+    if (uid !== undefined && (st.uid !== uid || (st.mode & 0o077) !== 0)) return null;
+    return dir;
+  } catch { return null; }
+}
+
+function cacheFile(key) {
+  const dir = cacheDir();
+  return dir && join(dir, `${key.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`);
 }
 
 function readCachedLive(key, useSharedCache) {
   if (!useSharedCache) return null;
   const mem = _liveMemCache.get(key);
   if (mem && Date.now() - mem.at < LIVE_CACHE_TTL_MS) return mem.value;
-  const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const p = join(tmpdir(), `open-energy-grid-${safeKey}.json`);
-  if (existsSync(p)) {
+  const p = cacheFile(key);
+  if (p && existsSync(p)) {
     try {
       const parsed = JSON.parse(readFileSync(p, 'utf8'));
       if (parsed && parsed.value && Date.now() - parsed.at < LIVE_CACHE_TTL_MS) {
@@ -82,9 +109,37 @@ function writeCachedLive(key, value, useSharedCache) {
   if (!useSharedCache) return;
   const entry = { at: Date.now(), value };
   _liveMemCache.set(key, entry);
-  const safeKey = key.replace(/[^a-zA-Z0-9_-]/g, '_');
-  const p = join(tmpdir(), `open-energy-grid-${safeKey}.json`);
-  try { writeFileSync(p, JSON.stringify(entry)); } catch { /* ignore */ }
+  const p = cacheFile(key);
+  if (!p) return;
+  const tmp = `${p}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(entry), { flag: 'wx', mode: 0o600 });
+    renameSync(tmp, p);
+  } catch { rmSync(tmp, { force: true }); }
+}
+
+/** Run a live lookup at most once at a time per key; remember success for the TTL and failure briefly. */
+async function liveOnce(key, useSharedCache, load) {
+  if (!useSharedCache) return load();
+  const cached = readCachedLive(key, true);
+  if (cached) return cached;
+  const failed = _liveErrCache.get(key);
+  if (failed && Date.now() - failed.at < LIVE_ERROR_TTL_MS) throw new EnergyGridError(failed.message, 'upstream_error', 502);
+  if (_liveInFlight.has(key)) return _liveInFlight.get(key);
+  const task = (async () => {
+    try {
+      const value = await load();
+      writeCachedLive(key, value, true);
+      return value;
+    } catch (err) {
+      _liveErrCache.set(key, { at: Date.now(), message: err?.message ?? String(err) });
+      throw err;
+    } finally {
+      _liveInFlight.delete(key);
+    }
+  })();
+  _liveInFlight.set(key, task);
+  return task;
 }
 
 export function summarize(mix) {
@@ -102,8 +157,36 @@ export function summarize(mix) {
 export function assertAllowed(url) {
   let u;
   try { u = new URL(url); } catch { throw new EnergyGridError('invalid URL', 'blocked_url', 400); }
-  if (u.protocol !== 'https:' || !ALLOWED_HOSTS.has(u.hostname)) throw new EnergyGridError(`host not allowlisted: ${u.hostname}`, 'blocked_url', 400);
+  if (u.protocol !== 'https:' || u.username || u.password || u.port || !ALLOWED_HOSTS.has(u.hostname)) throw new EnergyGridError(`host not allowlisted: ${u.hostname}`, 'blocked_url', 400);
   return u;
+}
+
+/** Read a JSON body with a hard size cap. Parser messages are dropped: they quote upstream content. */
+async function readJsonBounded(r) {
+  const reader = r.body?.getReader?.();
+  let text;
+  if (reader) {
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_UPSTREAM_BYTES) {
+        reader.cancel().catch(() => {});
+        throw new EnergyGridError('upstream response too large', 'upstream_error', 502);
+      }
+      chunks.push(value);
+    }
+    text = new TextDecoder().decode(Buffer.concat(chunks, total));
+  }
+  try { return text === undefined ? await r.json() : JSON.parse(text); }
+  catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    const bad = new EnergyGridError('upstream sent invalid JSON', 'parse_error', 502);
+    bad.upstreamStatus = 502; // retry like any other broken gateway answer
+    throw bad;
+  }
 }
 
 export async function safeFetchJson(url, { fetchImpl = globalThis.fetch, timeoutMs = 15000 } = {}) {
@@ -116,13 +199,13 @@ export async function safeFetchJson(url, { fetchImpl = globalThis.fetch, timeout
     const ctl = new AbortController();
     const t = setTimeout(() => ctl.abort(), timeoutMs);
     try {
-      const r = await fetchImpl(u.href, { signal: ctl.signal, headers: { accept: 'application/json', 'user-agent': 'open-energy-grid/0.1' } });
+      const r = await fetchImpl(u.href, { signal: ctl.signal, redirect: 'manual', headers: { accept: 'application/json', 'user-agent': 'open-energy-grid/0.1' } });
       if (!r.ok) {
         const err = new EnergyGridError(`upstream ${r.status}`, 'upstream_error', 502);
         err.upstreamStatus = r.status;
         throw err;
       }
-      return await r.json();
+      return await readJsonBounded(r);
     } catch (err) {
       lastErr = err;
       const retryable = err?.upstreamStatus === 429 || (err?.upstreamStatus >= 500) || !(err instanceof EnergyGridError);
@@ -194,6 +277,8 @@ async function smardLatest(filter, region, opts, sharedStamp) {
     if (!Array.isArray(stamps) || !stamps.length) throw new EnergyGridError('SMARD index empty', 'parse_error', 502);
     last = stamps[stamps.length - 1];
   }
+  // The stamp comes from upstream and becomes part of the next URL.
+  if (!Number.isSafeInteger(last) || last < 0) throw new EnergyGridError('SMARD index malformed', 'parse_error', 502);
   const data = parseSmardSeries(await safeFetchJson(`${base}/${filter}_${region}_hour_${last}.json`, opts));
   if (!data.length) throw new EnergyGridError(`SMARD series empty for ${filter}`, 'parse_error', 502);
   return data[data.length - 1];
@@ -279,47 +364,49 @@ export function parseBnetzaCsv(text) {
 // ---------- public API ----------
 const SMARD_REGION = { DE: 'DE', AT: 'AT' };
 
+async function fetchLiveGrid(cc, zone, opts) {
+  const errors = [];
+  try {
+    const rows = parseEnergyChartsPower(await safeFetchJson(`https://api.energy-charts.info/public_power?country=${cc.toLowerCase()}`, opts));
+    const row = [...rows].reverse().find((r) => SOURCE_KEYS.some((k) => r[k] > 0));
+    if (row) {
+      const mix = Object.fromEntries(SOURCE_KEYS.map((k) => [k, Math.round(row[k])]));
+      return {
+        country: cc, zone, source: 'energy-charts', live: true, isLive: true, fallback: false,
+        timestamp: new Date(row.ts * 1000).toISOString(), ...summarize(mix), ...mix,
+        license: 'CC BY 4.0', attribution: 'Fraunhofer ISE, energy-charts.info',
+      };
+    }
+    errors.push(`energy-charts public_power returned no non-zero rows for ${cc}`);
+  } catch (err) {
+    errors.push(`energy-charts (${cc}): ${err?.message ?? String(err)}`);
+  }
+  if (SMARD_REGION[cc]) {
+    try {
+      const { mix, ts } = await fetchSmardMix(SMARD_REGION[cc], opts);
+      return {
+        country: cc, zone, source: 'smard', live: true, isLive: true, fallback: false,
+        timestamp: new Date(ts * 1000).toISOString(), ...summarize(mix), ...mix,
+        license: 'CC BY 4.0', attribution: 'Bundesnetzagentur | SMARD.de',
+      };
+    } catch (err) {
+      errors.push(`smard (${SMARD_REGION[cc]}): ${err?.message ?? String(err)}`);
+    }
+  }
+  throw new EnergyGridError(errors.join('; ') || `live public_power unavailable for ${cc}`, 'upstream_error', 502);
+}
+
 export async function getGridMix(country, { live = false, fetchImpl, hour, timeoutMs = 15000 } = {}) {
   const { country: cc, zone } = resolveZone(country);
   const useSharedCache = !fetchImpl || fetchImpl === globalThis.fetch;
   let liveError;
   if (live) {
-    const cached = readCachedLive(`grid:${cc}:${zone}`, useSharedCache);
-    if (cached) return { ...cached, zone };
-    const opts = { fetchImpl, timeoutMs };
-    const errors = [];
     try {
-      const rows = parseEnergyChartsPower(await safeFetchJson(`https://api.energy-charts.info/public_power?country=${cc.toLowerCase()}`, opts));
-      const row = [...rows].reverse().find((r) => SOURCE_KEYS.some((k) => r[k] > 0));
-      if (row) {
-        const mix = Object.fromEntries(SOURCE_KEYS.map((k) => [k, Math.round(row[k])]));
-        const out = {
-          country: cc, zone, source: 'energy-charts', live: true, isLive: true, fallback: false,
-          timestamp: new Date(row.ts * 1000).toISOString(), ...summarize(mix), ...mix,
-          license: 'CC BY 4.0', attribution: 'Fraunhofer ISE, energy-charts.info',
-        };
-        writeCachedLive(`grid:${cc}:${zone}`, out, useSharedCache);
-        return out;
-      }
-      errors.push(`energy-charts public_power returned no non-zero rows for ${cc}`);
+      const out = await liveOnce(`grid:${cc}:${zone}`, useSharedCache, () => fetchLiveGrid(cc, zone, { fetchImpl, timeoutMs }));
+      return { ...out, zone };
     } catch (err) {
-      errors.push(`energy-charts (${cc}): ${err?.message ?? String(err)}`);
+      liveError = err?.message ?? String(err);
     }
-    if (SMARD_REGION[cc]) {
-      try {
-        const { mix, ts } = await fetchSmardMix(SMARD_REGION[cc], opts);
-        const out = {
-          country: cc, zone, source: 'smard', live: true, isLive: true, fallback: false,
-          timestamp: new Date(ts * 1000).toISOString(), ...summarize(mix), ...mix,
-          license: 'CC BY 4.0', attribution: 'Bundesnetzagentur | SMARD.de',
-        };
-        writeCachedLive(`grid:${cc}:${zone}`, out, useSharedCache);
-        return out;
-      } catch (err) {
-        errors.push(`smard (${SMARD_REGION[cc]}): ${err?.message ?? String(err)}`);
-      }
-    }
-    liveError = errors.join('; ') || `live public_power unavailable for ${cc}`;
   }
   const h = Number.isInteger(hour) ? hour : new Date().getUTCHours();
   if (h < 0 || h > 23) throw new EnergyGridError('hour must be 0..23');
@@ -332,29 +419,32 @@ export async function getGridMix(country, { live = false, fetchImpl, hour, timeo
   };
 }
 
+async function fetchLivePrices(cc, z, opts) {
+  let rows;
+  try {
+    rows = parseEnergyChartsPrice(await safeFetchJson(`https://api.energy-charts.info/price?bzn=${encodeURIComponent(z)}`, opts));
+  } catch (err) {
+    throw new EnergyGridError(`energy-charts price (bzn=${z}): ${err?.message ?? String(err)}`, 'upstream_error', 502);
+  }
+  if (!rows.length) throw new EnergyGridError(`energy-charts price returned empty series for bzn=${z}`, 'upstream_error', 502);
+  const last = rows.slice(-96);
+  return {
+    zone: z, country: cc, unit: 'EUR/MWh', source: 'energy-charts', live: true, isLive: true, fallback: false,
+    license: 'CC BY 4.0', attribution: 'Fraunhofer ISE, energy-charts.info',
+    hours: last.map((r) => ({ timestamp: new Date(r.ts * 1000).toISOString(), priceEurMwh: r.priceEurMwh })),
+    ...priceStats(last.map((r) => r.priceEurMwh)),
+  };
+}
+
 export async function getSpotPrices(zoneInput, { live = false, fetchImpl, timeoutMs = 15000 } = {}) {
   const { country: cc, zone: z } = resolveZone(zoneInput);
   const useSharedCache = !fetchImpl || fetchImpl === globalThis.fetch;
   let liveError;
   if (live) {
-    const cached = readCachedLive(`price:${z}`, useSharedCache);
-    if (cached) return cached;
     try {
-      const rows = parseEnergyChartsPrice(await safeFetchJson(`https://api.energy-charts.info/price?bzn=${encodeURIComponent(z)}`, { fetchImpl, timeoutMs }));
-      if (rows.length) {
-        const last = rows.slice(-96);
-        const out = {
-          zone: z, country: cc, unit: 'EUR/MWh', source: 'energy-charts', live: true, isLive: true, fallback: false,
-          license: 'CC BY 4.0', attribution: 'Fraunhofer ISE, energy-charts.info',
-          hours: last.map((r) => ({ timestamp: new Date(r.ts * 1000).toISOString(), priceEurMwh: r.priceEurMwh })),
-          ...priceStats(last.map((r) => r.priceEurMwh)),
-        };
-        writeCachedLive(`price:${z}`, out, useSharedCache);
-        return out;
-      }
-      liveError = `energy-charts price returned empty series for bzn=${z}`;
+      return await liveOnce(`price:${z}`, useSharedCache, () => fetchLivePrices(cc, z, { fetchImpl, timeoutMs }));
     } catch (err) {
-      liveError = `energy-charts price (bzn=${z}): ${err?.message ?? String(err)}`;
+      liveError = err?.message ?? String(err);
     }
   }
   const hours = seed().hourly[cc].map((e) => ({ hour: e.hour, priceEurMwh: e.priceEurMwh }));
