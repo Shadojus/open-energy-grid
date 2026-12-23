@@ -418,3 +418,10 @@ test('security: workflow actions are pinned to commits', async () => {
     for (const u of uses) assert.match(u, /@[0-9a-f]{40}\b/);
   }
 });
+
+test('SMARD: a non-numeric stamp from upstream never reaches a URL', async () => {
+  const urls = [];
+  const fetchImpl = async (url) => { urls.push(url); return Response.json({ timestamps: ['../../x'] }); };
+  await assert.rejects(core.fetchSmardMix('DE', { fetchImpl }), /SMARD index malformed/);
+  assert.ok(urls.every((u) => u.endsWith('/index_hour.json')));
+});

@@ -192,6 +192,9 @@ def _fetch_smard_mix(region: str, timeout_sec: float = 8.0) -> Tuple[Dict[str, i
     if not stamps:
         raise ValueError("SMARD index empty")
     last = stamps[-1]
+    # The stamp comes from upstream and becomes part of the next URL.
+    if type(last) is not int or last < 0:
+        raise ValueError("SMARD index malformed")
 
     def _one(item: Tuple[int, str]) -> Tuple[str, int, float]:
         flt, key = item

@@ -277,6 +277,8 @@ async function smardLatest(filter, region, opts, sharedStamp) {
     if (!Array.isArray(stamps) || !stamps.length) throw new EnergyGridError('SMARD index empty', 'parse_error', 502);
     last = stamps[stamps.length - 1];
   }
+  // The stamp comes from upstream and becomes part of the next URL.
+  if (!Number.isSafeInteger(last) || last < 0) throw new EnergyGridError('SMARD index malformed', 'parse_error', 502);
   const data = parseSmardSeries(await safeFetchJson(`${base}/${filter}_${region}_hour_${last}.json`, opts));
   if (!data.length) throw new EnergyGridError(`SMARD series empty for ${filter}`, 'parse_error', 502);
   return data[data.length - 1];
