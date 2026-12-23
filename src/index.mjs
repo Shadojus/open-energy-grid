@@ -243,6 +243,22 @@ export function parseEnergyChartsPower(json) {
   });
 }
 
+/**
+ * Latest row in which every source that normally reports has a value. Sources arrive at different
+ * times, so the newest rows are often partial and would skew the mix.
+ */
+export function latestCompleteRow(json, rows = parseEnergyChartsPower(json)) {
+  const expected = json.production_types.filter((pt) => {
+    if (!EC_MAP.some(([re]) => re.test(pt.name)) || !Array.isArray(pt.data)) return false;
+    const filled = pt.data.filter((v) => typeof v === 'number');
+    return filled.length > rows.length / 2 && filled.some((v) => v > 0);
+  });
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (SOURCE_KEYS.some((k) => rows[i][k] > 0) && expected.every((pt) => typeof pt.data[i] === 'number')) return rows[i];
+  }
+  return undefined;
+}
+
 /** Parse /price response → [{ts, priceEurMwh}] */
 export function parseEnergyChartsPrice(json) {
   if (!json || !Array.isArray(json.unix_seconds) || !Array.isArray(json.price)) throw new EnergyGridError('unexpected energy-charts price payload', 'parse_error', 502);
@@ -367,8 +383,8 @@ const SMARD_REGION = { DE: 'DE', AT: 'AT' };
 async function fetchLiveGrid(cc, zone, opts) {
   const errors = [];
   try {
-    const rows = parseEnergyChartsPower(await safeFetchJson(`https://api.energy-charts.info/public_power?country=${cc.toLowerCase()}`, opts));
-    const row = [...rows].reverse().find((r) => SOURCE_KEYS.some((k) => r[k] > 0));
+    const json = await safeFetchJson(`https://api.energy-charts.info/public_power?country=${cc.toLowerCase()}`, opts);
+    const row = latestCompleteRow(json, parseEnergyChartsPower(json));
     if (row) {
       const mix = Object.fromEntries(SOURCE_KEYS.map((k) => [k, Math.round(row[k])]));
       return {
@@ -377,7 +393,7 @@ async function fetchLiveGrid(cc, zone, opts) {
         license: 'CC BY 4.0', attribution: 'Fraunhofer ISE, energy-charts.info',
       };
     }
-    errors.push(`energy-charts public_power returned no non-zero rows for ${cc}`);
+    errors.push(`energy-charts public_power returned no complete rows for ${cc}`);
   } catch (err) {
     errors.push(`energy-charts (${cc}): ${err?.message ?? String(err)}`);
   }

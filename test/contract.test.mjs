@@ -425,3 +425,19 @@ test('SMARD: a non-numeric stamp from upstream never reaches a URL', async () =>
   await assert.rejects(core.fetchSmardMix('DE', { fetchImpl }), /SMARD index malformed/);
   assert.ok(urls.every((u) => u.endsWith('/index_hour.json')));
 });
+
+test('live mix skips partial newest rows', async () => {
+  const payload = {
+    unix_seconds: [1700000000, 1700000900, 1700001800],
+    production_types: [
+      { name: 'Solar', data: [100, 110, 120] },
+      { name: 'Fossil gas', data: [300, 310, null] },
+      { name: 'Wind offshore', data: [null, null, null] },
+    ],
+  };
+  const d = await core.getGridMix('DE', { live: true, fetchImpl: async () => ({ ok: true, status: 200, async json() { return payload; } }) });
+  assert.equal(d.live, true);
+  assert.equal(d.solarMw, 110);
+  assert.equal(d.gasMw, 310);
+  assert.equal(d.timestamp, new Date(1700000900 * 1000).toISOString());
+});
