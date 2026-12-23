@@ -40,6 +40,7 @@ export function summarize(mix: Partial<MixMw>): { totalMw: number; renewableShar
 export function assertAllowed(url: string): URL;
 export function safeFetchJson(url: string, opts?: { fetchImpl?: FetchImpl; timeoutMs?: number }): Promise<any>;
 export function parseEnergyChartsPower(json: any): Array<{ ts: number } & MixMw>;
+export function latestCompleteRow(json: any, rows?: Array<{ ts: number } & MixMw>): ({ ts: number } & MixMw) | undefined;
 export function parseEnergyChartsPrice(json: any): Array<{ ts: number; priceEurMwh: number }>;
 export function parseSmardSeries(json: any): Array<{ ts: number; value: number }>;
 export function fetchSmardMix(region: string, opts?: { fetchImpl?: FetchImpl; timeoutMs?: number }): Promise<{ mix: MixMw; ts: number }>;

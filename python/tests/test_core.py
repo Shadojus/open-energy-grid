@@ -253,6 +253,28 @@ class TestEnergyGridCore(unittest.TestCase):
         finally:
             pkg._OPENER = original
 
+    def test_live_mix_skips_partial_newest_rows(self):
+        import shadojus_energy_grid as pkg
+
+        payload = {
+            "unix_seconds": [1700000000, 1700000900, 1700001800],
+            "production_types": [
+                {"name": "Solar", "data": [100, 110, 120]},
+                {"name": "Fossil gas", "data": [300, 310, None]},
+                {"name": "Wind offshore", "data": [None, None, None]},
+            ],
+        }
+        original = pkg._fetch_json
+        pkg._fetch_json = lambda *_: payload
+        pkg._LIVE_CACHE.clear()
+        try:
+            res = pkg.get_grid_mix("DE", live=True)
+        finally:
+            pkg._fetch_json = original
+            pkg._LIVE_CACHE.clear()
+        self.assertTrue(res["live"])
+        self.assertEqual((res["solarMw"], res["gasMw"]), (110, 310))
+
 
 if __name__ == "__main__":
     unittest.main()

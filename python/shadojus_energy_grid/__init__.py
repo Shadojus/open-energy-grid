@@ -85,10 +85,10 @@ _EC_PATTERNS = (
     (re.compile(r"wind offshore", re.I), "windOffshoreMw"),
     (re.compile(r"wind onshore", re.I), "windOnshoreMw"),
     (re.compile(r"^hydro (run|water)|^hydro$", re.I), "hydroMw"),
-    (re.compile(r"biomass", re.I), "biomassMw"),
+    (re.compile(r"biomass|geothermal|other renewables", re.I), "biomassMw"),
     (re.compile(r"nuclear", re.I), "nuclearMw"),
-    (re.compile(r"fossil gas", re.I), "gasMw"),
-    (re.compile(r"hard coal|brown coal|lignite", re.I), "coalMw"),
+    (re.compile(r"fossil gas|fossil coal-derived gas", re.I), "gasMw"),
+    (re.compile(r"hard coal|brown coal|lignite|peat", re.I), "coalMw"),
 )
 
 _SEED_CACHE: Optional[Dict[str, Any]] = None
@@ -217,6 +217,24 @@ def _fetch_smard_mix(region: str, timeout_sec: float = 8.0) -> Tuple[Dict[str, i
     return mix, max_ts
 
 
+def _latest_complete_row(ptypes: List[Dict[str, Any]], rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Latest row in which every source that normally reports has a value (newest rows are often partial)."""
+    expected = []
+    for pt in ptypes:
+        data = pt.get("data") or []
+        if not any(rx.search(str(pt.get("name", ""))) for rx, _ in _EC_PATTERNS):
+            continue
+        filled = [v for v in data if isinstance(v, (int, float))]
+        if len(filled) > len(rows) / 2 and any(v > 0 for v in filled):
+            expected.append(data)
+    for idx in range(len(rows) - 1, -1, -1):
+        if any(rows[idx][k] > 0 for k in SOURCE_KEYS) and all(
+            idx < len(d) and isinstance(d[idx], (int, float)) for d in expected
+        ):
+            return rows[idx]
+    return None
+
+
 def get_grid_mix(
     country: str,
     hour: Optional[int] = None,
@@ -252,7 +270,7 @@ def get_grid_mix(
                                 row[target_key] += float(val)
                                 break
                 rows.append(row)
-            chosen = next((r for r in reversed(rows) if any(r[k] > 0 for k in SOURCE_KEYS)), None)
+            chosen = _latest_complete_row(ptypes, rows)
             if chosen:
                 mix_live = {k: int(round(chosen[k])) for k in SOURCE_KEYS}
                 out_live = {
@@ -270,7 +288,7 @@ def get_grid_mix(
                 }
                 _LIVE_CACHE[cache_key] = (time.time(), out_live)
                 return out_live
-            errors.append(f"energy-charts returned no non-zero rows for {cc}")
+            errors.append(f"energy-charts returned no complete rows for {cc}")
         except Exception as exc:
             errors.append(f"energy-charts ({cc}): {exc}")
 
