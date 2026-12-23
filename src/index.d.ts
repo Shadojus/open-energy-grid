@@ -54,3 +54,6 @@ export const MODES: Mode[];
 export const ALLOWED_HOSTS: Set<string>;
 export const ZONE_ALIASES: Readonly<Record<string, string>>;
 export const LIVE_CACHE_TTL_MS: number;
+export const LIVE_ERROR_TTL_MS: number;
+export const MAX_UPSTREAM_BYTES: number;
+export function printable(value: unknown, max?: number): string;

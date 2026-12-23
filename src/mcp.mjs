@@ -25,6 +25,9 @@ async function callTool(name, a = {}) {
 
 /** Handle one JSON-RPC message; returns response object or null for notifications. */
 export async function handle(msg) {
+  if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) {
+    return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request' } };
+  }
   const { id, method, params } = msg;
   const isNote = id === undefined || id === null;
   const ok = (result) => ({ jsonrpc: '2.0', id, result });
@@ -35,13 +38,13 @@ export async function handle(msg) {
       case 'ping': return ok({});
       case 'tools/list': return ok({ tools: TOOLS });
       case 'tools/call': {
-        if (!TOOLS.some((t) => t.name === params?.name)) return err(-32602, `unknown tool: ${params?.name}`);
+        if (!TOOLS.some((t) => t.name === params?.name)) return err(-32602, `unknown tool: ${core.printable(params?.name)}`);
         try {
           const r = await callTool(params.name, params.arguments);
           return ok({ content: [{ type: 'text', text: JSON.stringify(r, null, 2) }] });
         } catch (e) { return ok({ isError: true, content: [{ type: 'text', text: e.message }] }); }
       }
-      default: return isNote ? null : err(-32601, `method not found: ${method}`);
+      default: return isNote ? null : err(-32601, `method not found: ${core.printable(method)}`);
     }
   } catch (e) { return err(-32603, e.message); }
 }

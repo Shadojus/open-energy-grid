@@ -6,3 +6,7 @@ dist/
 *.egg-info/
 data/*.sqlite
 _site/
+.env
+.env.*
+*.pem
+*.key
