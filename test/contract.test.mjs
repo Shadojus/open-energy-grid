@@ -583,3 +583,26 @@ test('docs dashboard: window wraps midnight like the library, no dead parser', a
   assert.deepEqual([w.start, w.end, w.wraps], [22, 2, true]);
   assert.ok(w.contains(23) && w.contains(1) && !w.contains(2) && !w.contains(21));
 });
+
+test('SMARD: a region without lignite and offshore wind still answers; other sources count', async () => {
+  const t0 = 1700000000000;
+  const absent = (u) => u.includes('/1223/') || u.includes('/1225/');
+  const fetchImpl = async (u) => {
+    if (absent(u)) return new Response('not found', { status: 404 });
+    if (u.endsWith('index_hour.json')) return Response.json({ timestamps: [t0] });
+    return Response.json({ series: [[t0, 100]] });
+  };
+  const { mix } = await core.fetchSmardMix('AT', { fetchImpl });
+  assert.equal(mix.windOffshoreMw, 0);
+  assert.equal(mix.coalMw, 100); // hard coal only
+  assert.equal(mix.otherMw, 100); // "Sonstige Konventionelle"
+  assert.equal(mix.biomassMw, 200); // biomass + "Sonstige Erneuerbare"
+
+  // A source that has an index but no file for this week is a real gap, not an absent source.
+  const gap = async (u) => {
+    if (u.endsWith('index_hour.json')) return Response.json({ timestamps: [t0] });
+    if (u.includes('/4071/')) return new Response('not found', { status: 404 });
+    return Response.json({ series: [[t0, 100]] });
+  };
+  await assert.rejects(core.fetchSmardMix('DE', { fetchImpl: gap }), /upstream 404/);
+});

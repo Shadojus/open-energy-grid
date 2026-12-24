@@ -323,6 +323,42 @@ class TestEnergyGridCore(unittest.TestCase):
         self.assertEqual(ts, (t0 + hour) // 1000)
         self.assertEqual((mix["solarMw"], mix["coalMw"]), (200, 400))
 
+    def test_smard_region_without_lignite_and_offshore_still_answers(self):
+        import urllib.error
+        import shadojus_energy_grid as pkg
+
+        t0 = 1700000000000
+
+        def not_found(url):
+            return urllib.error.HTTPError(url, 404, "Not Found", None, None)
+
+        def fake(url, *_):
+            if "/1223/" in url or "/1225/" in url:
+                raise not_found(url)
+            if url.endswith("index_hour.json"):
+                return {"timestamps": [t0]}
+            return {"series": [[t0, 100]]}
+
+        def gap(url, *_):
+            if url.endswith("index_hour.json"):
+                return {"timestamps": [t0]}
+            if "/4071/" in url:
+                raise not_found(url)
+            return {"series": [[t0, 100]]}
+
+        original = pkg._fetch_json
+        try:
+            pkg._fetch_json = fake
+            mix, _ts = pkg._fetch_smard_mix("AT")
+            pkg._fetch_json = gap
+            with self.assertRaises(urllib.error.HTTPError):
+                pkg._fetch_smard_mix("DE")
+        finally:
+            pkg._fetch_json = original
+        self.assertEqual(
+            (mix["windOffshoreMw"], mix["coalMw"], mix["otherMw"], mix["biomassMw"]), (0, 100, 100, 200)
+        )
+
     def test_rounding_and_messages_match_the_node_library(self):
         import shadojus_energy_grid as pkg
 
