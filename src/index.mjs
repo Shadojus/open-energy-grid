@@ -10,12 +10,19 @@ const here = dirname(fileURLToPath(import.meta.url));
 const dataDir = join(here, '..', 'data');
 const readJson = (f) => JSON.parse(readFileSync(join(dataDir, f), 'utf8'));
 
+/** Package version, read once from package.json so every surface reports the same number. */
+export const VERSION = JSON.parse(readFileSync(join(here, '..', 'package.json'), 'utf8')).version;
+
 let _seed, _sources;
 export const seed = () => (_seed ??= readJson('seed.json'));
 export const sources = () => (_sources ??= readJson('SOURCES.json'));
 
-export const SOURCE_KEYS = ['solarMw', 'windOnshoreMw', 'windOffshoreMw', 'hydroMw', 'biomassMw', 'nuclearMw', 'gasMw', 'coalMw'];
-export const EMISSION_FACTORS = { solarMw: 41, windOnshoreMw: 11, windOffshoreMw: 12, hydroMw: 24, biomassMw: 230, nuclearMw: 12, gasMw: 490, coalMw: 820 };
+export const SOURCE_KEYS = ['solarMw', 'windOnshoreMw', 'windOffshoreMw', 'hydroMw', 'biomassMw', 'nuclearMw', 'gasMw', 'coalMw', 'oilMw', 'otherMw'];
+/**
+ * Lifecycle gCO2/kWh. IPCC AR5 medians for the first eight; oil and "other" (waste, unspecified)
+ * have no IPCC median and use common working values. See data/SOURCES.json.
+ */
+export const EMISSION_FACTORS = { solarMw: 41, windOnshoreMw: 11, windOffshoreMw: 12, hydroMw: 24, biomassMw: 230, nuclearMw: 12, gasMw: 490, coalMw: 820, oilMw: 650, otherMw: 350 };
 const RENEWABLE = ['solarMw', 'windOnshoreMw', 'windOffshoreMw', 'hydroMw', 'biomassMw'];
 export const MODES = ['greenest', 'cheapest', 'balanced'];
 export const ALLOWED_HOSTS = new Set(['api.energy-charts.info', 'www.smard.de']);
@@ -54,11 +61,12 @@ const round = (n, d = 1) => { const f = 10 ** d; return Math.round(n * f) / f; }
 export function resolveZone(input) {
   const s = seed();
   const k = String(input ?? '').trim().toUpperCase();
-  if (!k) throw new EnergyGridError(`unknown country/zone '${printable(input)}'. Supported: ${Object.keys(s.countries).join(', ')}`, 'unknown_country', 404);
+  const unknown = () => new EnergyGridError(`unknown country/zone '${printable(input)}'. Supported: ${Object.keys(s.countries).join(', ')}, DE-LU, NO1..NO5, DK1..DK2, SE1..SE4`, 'unknown_country', 404);
+  if (!k) throw unknown();
   if (s.countries[k]) return { country: k, zone: s.countries[k].zone };
   if (ZONE_ALIASES[k]) return { country: ZONE_ALIASES[k], zone: k };
   for (const [cc, c] of Object.entries(s.countries)) if (c.zone.toUpperCase() === k) return { country: cc, zone: c.zone };
-  throw new EnergyGridError(`unknown country/zone '${printable(input)}'. Supported: ${Object.keys(s.countries).join(', ')}, NO1..NO5, DK1..DK2, SE1..SE4`, 'unknown_country', 404);
+  throw unknown();
 }
 
 export function resolveCountry(input) {
@@ -199,7 +207,7 @@ export async function safeFetchJson(url, { fetchImpl = globalThis.fetch, timeout
     const ctl = new AbortController();
     const t = setTimeout(() => ctl.abort(), timeoutMs);
     try {
-      const r = await fetchImpl(u.href, { signal: ctl.signal, redirect: 'manual', headers: { accept: 'application/json', 'user-agent': 'open-energy-grid/0.1' } });
+      const r = await fetchImpl(u.href, { signal: ctl.signal, redirect: 'manual', headers: { accept: 'application/json', 'user-agent': `open-energy-grid/${VERSION}` } });
       if (!r.ok) {
         const err = new EnergyGridError(`upstream ${r.status}`, 'upstream_error', 502);
         err.upstreamStatus = r.status;
@@ -227,9 +235,13 @@ const EC_MAP = [
   [/^solar/i, 'solarMw'], [/wind offshore/i, 'windOffshoreMw'], [/wind onshore/i, 'windOnshoreMw'],
   [/^hydro (run|water)|^hydro$/i, 'hydroMw'], [/biomass|geothermal|other renewables/i, 'biomassMw'], [/nuclear/i, 'nuclearMw'],
   [/fossil gas|fossil coal-derived gas/i, 'gasMw'], [/hard coal|brown coal|lignite|peat/i, 'coalMw'],
+  [/fossil oil|oil shale/i, 'oilMw'], [/waste|others/i, 'otherMw'],
 ];
 
-/** Parse /public_power response → [{ts, solarMw, ...}] (null values skipped, pumped storage ignored). */
+/**
+ * Parse /public_power response → [{ts, solarMw, ...}]. Null values are skipped. Pumped storage,
+ * load and cross-border trading are not generation and stay out of the mix.
+ */
 export function parseEnergyChartsPower(json) {
   if (!json || !Array.isArray(json.unix_seconds) || !Array.isArray(json.production_types)) throw new EnergyGridError('unexpected energy-charts payload', 'parse_error', 502);
   return json.unix_seconds.map((ts, i) => {
@@ -284,7 +296,7 @@ export function parseSmardSeries(json) {
   return json.series.filter((p) => Array.isArray(p) && typeof p[1] === 'number').map(([ms, v]) => ({ ts: Math.floor(ms / 1000), value: v }));
 }
 
-async function smardLatest(filter, region, opts, sharedStamp) {
+async function smardSeries(filter, region, opts, sharedStamp) {
   const base = `https://www.smard.de/app/chart_data/${filter}/${region}`;
   let last = sharedStamp;
   if (!last) {
@@ -297,7 +309,19 @@ async function smardLatest(filter, region, opts, sharedStamp) {
   if (!Number.isSafeInteger(last) || last < 0) throw new EnergyGridError('SMARD index malformed', 'parse_error', 502);
   const data = parseSmardSeries(await safeFetchJson(`${base}/${filter}_${region}_hour_${last}.json`, opts));
   if (!data.length) throw new EnergyGridError(`SMARD series empty for ${filter}`, 'parse_error', 502);
-  return data[data.length - 1];
+  return data;
+}
+
+/**
+ * Sources report at different times. Take the newest hour that every series has, so the mix never
+ * adds up values from different hours.
+ */
+export function alignSmardSeries(seriesList) {
+  const maps = seriesList.map((rows) => new Map(rows.map((r) => [r.ts, r.value])));
+  const candidates = [...maps[0].keys()].sort((a, b) => b - a);
+  const ts = candidates.find((t) => maps.every((m) => m.has(t)));
+  if (ts === undefined) throw new EnergyGridError('SMARD series share no common hour', 'parse_error', 502);
+  return { ts, values: maps.map((m) => m.get(ts)) };
 }
 
 function berlinMondayMs(nowMs = Date.now()) {
@@ -319,32 +343,32 @@ function berlinMondayMs(nowMs = Date.now()) {
 
 export async function fetchSmardMix(region, opts = {}) {
   const smardOpts = { ...opts, timeoutMs: opts.timeoutMs ?? 8000 };
-  const entries = Object.entries(SMARD_FILTERS).filter(([, key]) => Boolean(key));
+  const entries = Object.entries(SMARD_FILTERS);
   const isDefaultFetch = !opts.fetchImpl || opts.fetchImpl === globalThis.fetch;
-  let points;
+  const load = async (stamp) => alignSmardSeries(await Promise.all(entries.map(([f]) => smardSeries(f, region, smardOpts, stamp))));
+  let aligned;
   if (isDefaultFetch) {
-    const guessedStamp = berlinMondayMs();
-    try {
-      points = await Promise.all(entries.map(async ([f, key]) => ({ key, p: await smardLatest(f, region, smardOpts, guessedStamp) })));
-    } catch {
-      points = null;
-    }
+    // Weekly files start Monday 00:00 Europe/Berlin: guessing the stamp saves the index round trip.
+    try { aligned = await load(berlinMondayMs()); } catch { aligned = null; }
   }
-  if (!points) {
+  if (!aligned) {
     const [firstFilter] = entries[0];
     const idx = await safeFetchJson(`https://www.smard.de/app/chart_data/${firstFilter}/${region}/index_hour.json`, smardOpts);
     const stamps = idx?.timestamps;
     if (!Array.isArray(stamps) || !stamps.length) throw new EnergyGridError('SMARD index empty', 'parse_error', 502);
-    const last = stamps[stamps.length - 1];
-    points = await Promise.all(entries.map(async ([f, key]) => ({ key, p: await smardLatest(f, region, smardOpts, last) })));
+    // Right after a week starts the newest file can still be empty for some sources: then the week before counts.
+    let lastErr;
+    for (const stamp of stamps.slice(-2).reverse()) {
+      try { aligned = await load(stamp); break; } catch (err) {
+        lastErr = err;
+        if (/malformed/.test(err?.message ?? '')) break;
+      }
+    }
+    if (!aligned) throw lastErr;
   }
   const mix = Object.fromEntries(SOURCE_KEYS.map((k) => [k, 0]));
-  let ts = 0;
-  for (const { key, p } of points) {
-    mix[key] += Math.max(0, Math.round(p.value));
-    ts = Math.max(ts, p.ts);
-  }
-  return { mix, ts };
+  entries.forEach(([, key], i) => { mix[key] += Math.max(0, Math.round(aligned.values[i])); });
+  return { mix, ts: aligned.ts };
 }
 
 // ---------- offline import parsers: EV chargers ----------
@@ -412,8 +436,16 @@ async function fetchLiveGrid(cc, zone, opts) {
   throw new EnergyGridError(errors.join('; ') || `live public_power unavailable for ${cc}`, 'upstream_error', 502);
 }
 
+/** Hour of the seed profile (UTC, 0..23). Omitted means the current UTC hour; anything else must be a valid hour. */
+function seedHour(hour) {
+  if (hour === undefined || hour === null) return new Date().getUTCHours();
+  if (!Number.isInteger(hour) || hour < 0 || hour > 23) throw new EnergyGridError('hour must be an integer 0..23');
+  return hour;
+}
+
 export async function getGridMix(country, { live = false, fetchImpl, hour, timeoutMs = 15000 } = {}) {
   const { country: cc, zone } = resolveZone(country);
+  const seedH = seedHour(hour); // validate before any network call
   const useSharedCache = !fetchImpl || fetchImpl === globalThis.fetch;
   let liveError;
   if (live) {
@@ -424,10 +456,9 @@ export async function getGridMix(country, { live = false, fetchImpl, hour, timeo
       liveError = err?.message ?? String(err);
     }
   }
-  const h = Number.isInteger(hour) ? hour : new Date().getUTCHours();
-  if (h < 0 || h > 23) throw new EnergyGridError('hour must be 0..23');
+  const h = seedH;
   const e = seed().hourly[cc][h];
-  const mix = Object.fromEntries(SOURCE_KEYS.map((k) => [k, e[k]]));
+  const mix = Object.fromEntries(SOURCE_KEYS.map((k) => [k, e[k] ?? 0]));
   return {
     country: cc, zone, source: 'seed', live: false, isLive: false, fallback: Boolean(live),
     ...(live && liveError ? { liveError } : {}),
@@ -526,7 +557,8 @@ export function chargersNear(lat, lng, { radiusKm = 25, minKw = 50, chargers } =
 export function listSources() { return sources(); }
 export function listCountries() { return Object.entries(seed().countries).map(([cc, c]) => ({ country: cc, name: c.name, zone: c.zone })); }
 
-// ---------- Worldwide OWID/Ember 214-country & 53 ENTSO-E + 14 UK Regional Catalog ----------
+// ---------- Catalog: 214 annual country profiles (OWID/Ember), 53 Energy-Charts zones, 14 GB regions ----------
+// The zone and region lists are reference data. Live lookups cover the countries in listCountries().
 export const ENTSOE_ZONES = Object.freeze([
   'AL', 'AM', 'AT', 'AZ', 'BA', 'BE', 'BG', 'CH', 'CY', 'CZ', 'DE-LU', 'DK1', 'DK2',
   'EE', 'ES', 'FI', 'FR', 'GE', 'GR', 'HR', 'HU', 'IE',

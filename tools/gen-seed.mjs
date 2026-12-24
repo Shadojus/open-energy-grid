@@ -1,10 +1,11 @@
-// Deterministic generator for data/seed.json (illustrative, realistic-magnitude profiles; NOT live data).
+// Deterministic generator for the bundled seed (illustrative, realistic-magnitude profiles; NOT live data).
+// Writes data/seed.json and its two copies (docs/, python/) so the three can never drift apart.
 import { writeFileSync, mkdirSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-// avg MW per source, zone, avg price, typical daily price swing
+// name, default bidding zone, average day-ahead price (EUR/MWh), average MW per source
 const C = {
   DE: ['Germany', 'DE-LU', 82, { solarMw: 9000, windOnshoreMw: 14000, windOffshoreMw: 2800, hydroMw: 1700, biomassMw: 4200, nuclearMw: 0, gasMw: 6500, coalMw: 14000 }],
   AT: ['Austria', 'AT', 85, { solarMw: 1500, windOnshoreMw: 1700, windOffshoreMw: 0, hydroMw: 5200, biomassMw: 450, nuclearMw: 0, gasMw: 1100, coalMw: 100 }],
@@ -17,11 +18,16 @@ const C = {
   ES: ['Spain', 'ES', 58, { solarMw: 6500, windOnshoreMw: 6200, windOffshoreMw: 0, hydroMw: 2800, biomassMw: 300, nuclearMw: 6000, gasMw: 4200, coalMw: 300 }],
   PL: ['Poland', 'PL', 105, { solarMw: 2200, windOnshoreMw: 3200, windOffshoreMw: 0, hydroMw: 250, biomassMw: 600, nuclearMw: 0, gasMw: 2300, coalMw: 11500 }],
 };
-// lifecycle gCO2/kWh (IPCC medians)
-const EF = { solarMw: 41, windOnshoreMw: 11, windOffshoreMw: 12, hydroMw: 24, biomassMw: 230, nuclearMw: 12, gasMw: 490, coalMw: 820 };
+// lifecycle gCO2/kWh, same values as EMISSION_FACTORS in src/index.mjs
+const EF = { solarMw: 41, windOnshoreMw: 11, windOffshoreMw: 12, hydroMw: 24, biomassMw: 230, nuclearMw: 12, gasMw: 490, coalMw: 820, oilMw: 650, otherMw: 350 };
 const SRC = Object.keys(EF);
 const sh = (h) => Math.max(0, Math.sin(((h - 6) / 12) * Math.PI)); // solar shape 6-18h
-const out = { schema: 1, note: 'Illustrative seed profiles, not live measurements. Typical-day synthetic curves.', license: 'CC0-1.0 (synthetic)', countries: {}, hourly: {}, chargers: [] };
+const out = {
+  schema: 1,
+  note: 'Illustrative seed profiles, not live measurements. Typical-day synthetic curves, hours in UTC.',
+  chargersNote: 'Sample fast-charging hubs for demos and tests: approximate city-level coordinates and synthetic stall counts. Not a verified registry and not for navigation; import real data with parseBnetzaCsv / parseOpenChargeMap.',
+  license: 'CC0-1.0 (synthetic)', countries: {}, hourly: {}, chargers: [],
+};
 let seed = 7;
 const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296);
 for (const [cc, [name, zone, price, mix]] of Object.entries(C)) {
@@ -38,13 +44,15 @@ for (const [cc, [name, zone, price, mix]] of Object.entries(C)) {
     m.hydroMw = Math.round(mix.hydroMw * (0.9 + 0.2 * Math.sin(((h - 8) / 24) * 2 * Math.PI)));
     m.biomassMw = mix.biomassMw;
     m.nuclearMw = mix.nuclearMw;
-    const demand = (x => x)(1 + 0.18 * Math.sin(((h - 9) / 24) * 2 * Math.PI) + (h >= 17 && h <= 20 ? 0.08 : 0));
+    const demand = 1 + 0.18 * Math.sin(((h - 9) / 24) * 2 * Math.PI) + (h >= 17 && h <= 20 ? 0.08 : 0);
     const base = Object.values(mix).reduce((a, b) => a + b, 0) * demand;
     const clean = m.solarMw + m.windOnshoreMw + m.windOffshoreMw + m.hydroMw + m.biomassMw + m.nuclearMw;
     const fossilNeed = Math.max(0, base - clean);
     const gasShare = (mix.gasMw + 1) / (mix.gasMw + mix.coalMw + 1);
     m.gasMw = Math.round(fossilNeed * gasShare);
     m.coalMw = Math.round(fossilNeed * (1 - gasShare));
+    m.oilMw = 0; // the typical-day profiles model no oil or unspecified generation
+    m.otherMw = 0;
     const total = SRC.reduce((a, k) => a + m[k], 0);
     const ren = m.solarMw + m.windOnshoreMw + m.windOffshoreMw + m.hydroMw + m.biomassMw;
     const co2 = SRC.reduce((a, k) => a + m[k] * EF[k], 0) / total;
@@ -53,9 +61,12 @@ for (const [cc, [name, zone, price, mix]] of Object.entries(C)) {
     p = Math.round((p + (rnd() - 0.5) * 4) * 100) / 100;
     hours.push({ hour: h, ...m, loadMw: Math.round(base), renewableSharePct: Math.round((ren / total) * 1000) / 10, co2IntensityGPerKwh: Math.round(co2), priceEurMwh: p });
   }
+  // Scale the curve so that its mean is the stated average price: shape stays, level matches avgPriceEurMwh.
+  const scale = price / (hours.reduce((a, e) => a + e.priceEurMwh, 0) / hours.length);
+  for (const e of hours) e.priceEurMwh = Math.round(e.priceEurMwh * scale * 100) / 100;
   out.hourly[cc] = hours;
 }
-// ~80 curated public fast-charging hubs: [operator, name, country, lat, lng, kw, connectors]
+// 80 sample fast-charging hubs (approximate locations, see chargersNote): [operator, name, country, lat, lng, kw, connectors]
 const H = [
   ['IONITY', 'Wilnsdorf Ost', 'DE', 50.7766, 8.0905, 350, 'CCS'], ['IONITY', 'Montabaur', 'DE', 50.4467, 7.8336, 350, 'CCS'],
   ['Tesla', 'Supercharger Berlin Lichtenberg', 'DE', 52.5160, 13.5130, 250, 'NACS/CCS'], ['EnBW', 'Hypernetz Hamburg Nord', 'DE', 53.6240, 9.9800, 300, 'CCS'],
@@ -101,6 +112,8 @@ const H = [
 H.forEach(([operator, name, country, lat, lng, maxKw, conn], i) => {
   out.chargers.push({ id: `OEG-${String(i + 1).padStart(3, '0')}`, name, operator, country, lat, lng, maxKw, connectors: conn.split('/'), stalls: 4 + ((i * 7) % 17), openingHours: '24/7' });
 });
-mkdirSync(join(root, 'data'), { recursive: true });
-writeFileSync(join(root, 'data', 'seed.json'), JSON.stringify(out));
+for (const dir of [['data'], ['docs'], ['python', 'shadojus_energy_grid']]) {
+  mkdirSync(join(root, ...dir), { recursive: true });
+  writeFileSync(join(root, ...dir, 'seed.json'), JSON.stringify(out));
+}
 console.log('chargers', out.chargers.length);

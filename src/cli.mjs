@@ -6,14 +6,17 @@ import * as core from './index.mjs';
 const HELP = `open-energy-grid — grid mix, CO2, spot prices, smart charging, EV chargers
 
 Usage:
-  oeg grid <country|zone> [--live] [--json]
-  oeg prices <zone|country> [--live] [--json]
+  oeg grid <country|zone> [--live] [--hour 0..23]
+  oeg prices <zone|country> [--live]
   oeg window <country|zone> [--hours 3 | --duration 3] [--mode greenest|cheapest|balanced]
   oeg optimal-window <country|zone> [--hours 3 | --duration 3] [--mode greenest|cheapest|balanced]
   oeg chargers (<lat>,<lng> | <lat> <lng>) [--radius 25] [--min-kw 50]
+  oeg countries
   oeg sources
-  oeg serve [--port 8787] [--host 127.0.0.1]
+  oeg serve [--port 8787] [--host 127.0.0.1]   (TRUST_PROXY=<n> behind reverse proxies)
   oeg mcp              (or --mcp: MCP stdio server)
+
+Output is always JSON. Seed hours are UTC; the seed is an illustrative typical day, not a measurement.
 `;
 
 const BOOL_FLAGS = new Set(['live', 'json', 'help', 'version', 'mcp']);
@@ -59,12 +62,12 @@ function parseCoords(posRest, flags) {
 export async function run(argv, out = (s) => console.log(s)) {
   const { pos, flags } = parseArgs(argv);
   if (flags.mcp) return (await import('./mcp.mjs')).startStdio();
-  if (flags.version) return out('0.1.0');
+  if (flags.version) return out(core.VERSION);
   const [cmd, a] = pos;
   if (!cmd || flags.help || cmd === 'help') return out(HELP);
   const print = (o) => out(JSON.stringify(o, null, 2));
   switch (cmd) {
-    case 'grid': return print(await core.getGridMix(a, { live: !!flags.live }));
+    case 'grid': return print(await core.getGridMix(a, { live: !!flags.live, hour: flags.hour !== undefined ? Number(flags.hour) : undefined }));
     case 'prices': return print(await core.getSpotPrices(a, { live: !!flags.live }));
     case 'window':
     case 'optimal-window': {
@@ -76,13 +79,14 @@ export async function run(argv, out = (s) => console.log(s)) {
       const [lat, lng] = parseCoords(pos.slice(1), flags);
       return print(core.chargersNear(lat, lng, { radiusKm: flags.radius !== undefined ? Number(flags.radius) : 25, minKw: flags['min-kw'] !== undefined ? Number(flags['min-kw']) : 50 }));
     }
+    case 'countries': return print(core.listCountries());
     case 'sources': return print(core.listSources());
     case 'serve': {
       const port = flags.port !== undefined ? Number(flags.port) : Number(process.env.PORT || 8787);
       if (!Number.isInteger(port) || port < 0 || port > 65535) throw new core.EnergyGridError('invalid --port');
       const host = typeof flags.host === 'string' ? flags.host : (process.env.HOST || '127.0.0.1');
       const { createApp } = await import('./server.mjs');
-      const srv = createApp({});
+      const srv = createApp({ trustProxy: Number(process.env.TRUST_PROXY) || 0 });
       await new Promise((resolve) => srv.listen(port, host, resolve));
       return out(`open-energy-grid listening on http://${host}:${srv.address().port}`);
     }

@@ -1,7 +1,7 @@
 export type Mode = 'greenest' | 'cheapest' | 'balanced';
 export interface MixMw {
   solarMw: number; windOnshoreMw: number; windOffshoreMw: number; hydroMw: number;
-  biomassMw: number; nuclearMw: number; gasMw: number; coalMw: number;
+  biomassMw: number; nuclearMw: number; gasMw: number; coalMw: number; oilMw: number; otherMw: number;
 }
 export interface GridMix extends MixMw {
   country: string; zone: string; source: 'energy-charts' | 'smard' | 'seed';
@@ -46,9 +46,27 @@ export function parseSmardSeries(json: any): Array<{ ts: number; value: number }
 export function fetchSmardMix(region: string, opts?: { fetchImpl?: FetchImpl; timeoutMs?: number }): Promise<{ mix: MixMw; ts: number }>;
 export function parseOpenChargeMap(arr: any[]): Charger[];
 export function parseBnetzaCsv(text: string): Charger[];
+export function alignSmardSeries(seriesList: Array<Array<{ ts: number; value: number }>>): { ts: number; values: number[] };
 export function listSources(): any;
+export function sources(): any;
 export function listCountries(): Array<{ country: string; name: string; zone: string }>;
 export function seed(): any;
+/** Annual country profile from Our World in Data / Ember (CC BY 4.0). */
+export interface WorldGrid {
+  c: string; iso3?: string; de: string; en: string; cont: string; city?: string; lat: number; lon: number;
+  year: number; genTwh: number | null; co2: number | null; renPct: number | null; lowCarbonPct: number | null;
+  mix: { solar: number; wind: number; hydro: number; bio: number; nuclear: number; gas: number; coal: number; oil: number; other: number };
+  /** [year, gCO2/kWh, renewable %, TWh] */
+  hist: Array<[number, number | null, number | null, number | null]>;
+}
+export function loadWorldGrids(): { schema: string; source: string; sourceUrl: string; harvestedAt: string; count: number; countries: WorldGrid[] };
+export function listWorldGrids(opts?: { continent?: string; q?: string }): WorldGrid[];
+export function getWorldGrid(code: string): WorldGrid | null;
+/** Bidding-zone codes known to Energy-Charts. Catalog only: live lookups support the countries in listCountries(). */
+export const ENTSOE_ZONES: readonly string[];
+export const UK_REGIONS: ReadonlyArray<{ zone: string; regionId: number; name: string }>;
+export const VERSION: string;
+export const SMARD_FILTERS: Record<number, keyof MixMw>;
 export const SOURCE_KEYS: Array<keyof MixMw>;
 export const EMISSION_FACTORS: Record<keyof MixMw, number>;
 export const MODES: Mode[];

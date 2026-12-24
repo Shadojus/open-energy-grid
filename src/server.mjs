@@ -5,7 +5,15 @@ import { pathToFileURL } from 'node:url';
 import { isIP, isIPv6 } from 'node:net';
 import * as core from './index.mjs';
 
-const VERSION = '0.1.0';
+const { VERSION } = core;
+
+/** Integer query value, or undefined when the parameter is absent. Empty and non-numeric values are errors, not defaults. */
+function intParam(q, name) {
+  if (!q.has(name)) return undefined;
+  const raw = q.get(name).trim();
+  if (!/^-?\d+$/.test(raw)) throw new core.EnergyGridError(`${name} must be an integer`);
+  return Number(raw);
+}
 
 /** Rate-limit key: IPv4 as-is, IPv6 collapsed to its /64. */
 export function rateKey(ip = '') {
@@ -66,10 +74,11 @@ export function openapi() {
     paths: {
       '/health': { get: { summary: 'Liveness', responses: ok('OK') } },
       '/openapi.json': { get: { summary: 'This document', responses: ok('OpenAPI 3.1.0') } },
-      '/v1/grid/{country}': { get: { summary: 'Generation mix + CO2 intensity', parameters: [p('country'), q('live', { type: 'boolean' })], responses: ok('Grid mix') } },
+      '/v1/countries': { get: { summary: 'Supported countries and their default bidding zone', responses: ok('Countries') } },
+      '/v1/grid/{country}': { get: { summary: 'Generation mix + CO2 intensity', parameters: [p('country'), q('live', { type: 'boolean' }), q('hour', { type: 'integer', minimum: 0, maximum: 23 }, false, 'UTC hour of the offline seed profile (default: current UTC hour). Ignored when live data is returned.')], responses: ok('Grid mix') } },
       '/v1/prices/{zone}': { get: { summary: 'Day-ahead spot prices (EUR/MWh)', parameters: [p('zone'), q('live', { type: 'boolean' })], responses: ok('Prices') } },
-      '/v1/optimal-window': { get: { summary: 'Smart-charging window', parameters: [q('country', { type: 'string' }, true), q('durationHours', { type: 'integer', minimum: 1, maximum: 24, default: 3 }), q('mode', { enum: ['greenest', 'cheapest', 'balanced'], default: 'greenest' })], responses: ok('Window') } },
-      '/v1/chargers/near': { get: { summary: 'Public fast chargers near a point', parameters: [q('lat', { type: 'number' }, true), q('lng', { type: 'number' }, true), q('radiusKm', { type: 'number', default: 25 }), q('minKw', { type: 'number', default: 50 })], responses: ok('Chargers') } },
+      '/v1/optimal-window': { get: { summary: 'Best contiguous window over the typical-day seed profile (hours in UTC, wraps midnight)', parameters: [q('country', { type: 'string' }, true), q('durationHours', { type: 'integer', minimum: 1, maximum: 24, default: 3 }), q('hours', { type: 'integer', minimum: 1, maximum: 24 }, false, 'Alias of durationHours'), q('mode', { enum: ['greenest', 'cheapest', 'balanced'], default: 'greenest' })], responses: ok('Window') } },
+      '/v1/chargers/near': { get: { summary: 'Sample fast-charging hubs near a point (illustrative seed, not a verified registry)', parameters: [q('lat', { type: 'number' }, true), q('lng', { type: 'number' }, true), q('radiusKm', { type: 'number', default: 25 }), q('minKw', { type: 'number', default: 50 })], responses: ok('Chargers') } },
       '/v1/sources': { get: { summary: 'Data sources and licenses', responses: ok('Sources') } },
     },
   };
@@ -92,12 +101,13 @@ export function createApp({ rateLimit = { limit: 60, windowMs: 60_000 }, fetchIm
     if (path === '/health') return { body: { status: 'ok', version: VERSION }, cache: false };
     if (path === '/openapi.json') return { body: openapi() };
     if (path === '/v1/sources') return { body: core.listSources() };
-    if ((m = path.match(/^\/v1\/grid\/([^/]+)$/))) return { body: await core.getGridMix(decodeSegment(m[1]), { live, fetchImpl }), cache: !live };
+    if (path === '/v1/countries') return { body: core.listCountries() };
+    if ((m = path.match(/^\/v1\/grid\/([^/]+)$/))) return { body: await core.getGridMix(decodeSegment(m[1]), { live, fetchImpl, hour: intParam(q, 'hour') }), cache: !live };
     if ((m = path.match(/^\/v1\/prices\/([^/]+)$/))) return { body: await core.getSpotPrices(decodeSegment(m[1]), { live, fetchImpl }), cache: !live };
     if (path === '/v1/optimal-window') {
       if (!q.get('country')) throw new core.EnergyGridError('country is required');
-      const durParam = q.has('durationHours') ? q.get('durationHours') : q.get('hours');
-      return { body: core.optimalWindow(q.get('country'), { durationHours: durParam !== null ? Number(durParam) : 3, mode: q.get('mode') || 'greenest' }) };
+      const duration = intParam(q, q.has('durationHours') ? 'durationHours' : 'hours');
+      return { body: core.optimalWindow(q.get('country'), { durationHours: duration ?? 3, mode: q.get('mode') || 'greenest' }) };
     }
     if (path === '/v1/chargers/near') {
       if (!q.has('lat') || !q.has('lng') || q.get('lat').trim() === '' || q.get('lng').trim() === '') {

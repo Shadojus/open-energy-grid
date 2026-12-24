@@ -13,9 +13,11 @@
     { key: 'solarMw',        label: 'Solar',         color: '#F59E0B', renewable: true  },
     { key: 'gasMw',          label: 'Gas',           color: '#F97316', renewable: false },
     { key: 'coalMw',         label: 'Coal',          color: '#64748B', renewable: false },
+    { key: 'oilMw',          label: 'Oil',           color: '#B45309', renewable: false },
+    { key: 'otherMw',        label: 'Other',         color: '#94A3B8', renewable: false },
   ];
 
-  // Lifecycle gCO2/kWh (IPCC medians, matching tools/gen-seed.mjs)
+  // Lifecycle gCO2/kWh, same values as EMISSION_FACTORS in src/index.mjs
   const EF = {
     solarMw: 41,
     windOnshoreMw: 11,
@@ -25,6 +27,8 @@
     nuclearMw: 12,
     gasMw: 490,
     coalMw: 820,
+    oilMw: 650,
+    otherMw: 350,
   };
 
   const MODE_META = {
@@ -157,130 +161,6 @@
     throw lastErr || new Error('Unable to load seed.json');
   }
 
-  // Map Fraunhofer Energy-Charts production_types name to our schema key
-  function classifyProductionType(name) {
-    const n = String(name || '').toLowerCase();
-    if (n.includes('solar')) return 'solarMw';
-    if (n.includes('wind onshore')) return 'windOnshoreMw';
-    if (n.includes('wind offshore')) return 'windOffshoreMw';
-    if (n.includes('hydro') && !n.includes('consumption')) return 'hydroMw';
-    if (n.includes('biomass')) return 'biomassMw';
-    if (n.includes('nuclear')) return 'nuclearMw';
-    if (n.includes('fossil gas')) return 'gasMw';
-    if (n.includes('coal') || n.includes('lignite')) return 'coalMw';
-    if (n === 'load' || n.includes('residual load') === false && n.startsWith('load')) return 'loadMw';
-    return null;
-  }
-
-  // Parse Fraunhofer ISE Energy-Charts live DE response into 24h array
-  function parseEnergyChartsLive(powerJson, priceJson, fallbackHourly) {
-    if (!powerJson || !Array.isArray(powerJson.unix_seconds) || !Array.isArray(powerJson.production_types)) {
-      throw new Error('Unexpected public_power payload');
-    }
-
-    const times = powerJson.unix_seconds;
-    if (times.length < 24) throw new Error('Insufficient live timestamps');
-
-    // Bucket into 24 UTC/local hours (using latest 24 hours available)
-    const maxTs = times[times.length - 1];
-    const cutoffTs = maxTs - 24 * 3600 + 1;
-
-    const buckets = Array.from({ length: 24 }, (_, h) => ({
-      hour: h,
-      counts: {},
-      sums: {
-        solarMw: 0, windOnshoreMw: 0, windOffshoreMw: 0, hydroMw: 0,
-        biomassMw: 0, nuclearMw: 0, gasMw: 0, coalMw: 0, loadMw: 0,
-      },
-      priceSum: 0,
-      priceCount: 0,
-    }));
-
-    // Track per-type series indices
-    for (const pt of powerJson.production_types) {
-      const key = classifyProductionType(pt.name);
-      if (!key || !Array.isArray(pt.data)) continue;
-
-      // Aggregate per timestamp index first so multiple coal/hydro subtypes sum cleanly
-      for (let i = 0; i < times.length; i++) {
-        const ts = times[i];
-        if (ts < cutoffTs) continue;
-        const val = pt.data[i];
-        if (val == null || !Number.isFinite(val)) continue;
-        const h = new Date(ts * 1000).getHours();
-        const b = buckets[h];
-        b.sums[key] += Math.max(0, val);
-        b.counts[key] = (b.counts[key] || 0) + 1;
-      }
-    }
-
-    // Count how many subtypes contributed to each key so we compute mean per hour accurately
-    const subtypeCounts = {};
-    for (const pt of powerJson.production_types) {
-      const key = classifyProductionType(pt.name);
-      if (key) subtypeCounts[key] = (subtypeCounts[key] || 0) + 1;
-    }
-
-    // Merge price data if available
-    if (priceJson && Array.isArray(priceJson.unix_seconds) && Array.isArray(priceJson.price)) {
-      const pTimes = priceJson.unix_seconds;
-      const pMax = pTimes[pTimes.length - 1];
-      const pCutoff = pMax - 24 * 3600 + 1;
-      for (let i = 0; i < pTimes.length; i++) {
-        const ts = pTimes[i];
-        if (ts < pCutoff) continue;
-        const p = priceJson.price[i];
-        if (p == null || !Number.isFinite(p)) continue;
-        const h = new Date(ts * 1000).getHours();
-        buckets[h].priceSum += p;
-        buckets[h].priceCount += 1;
-      }
-    }
-
-    let validHours = 0;
-    const hourly = buckets.map((b, h) => {
-      const fb = fallbackHourly ? fallbackHourly[h] : null;
-      const rec = { hour: h };
-      let total = 0;
-
-      for (const s of SOURCES) {
-        const k = s.key;
-        const rawCount = b.counts[k] || 0;
-        const subC = subtypeCounts[k] || 1;
-        const samplesPerSubtype = rawCount / subC;
-        const mw = samplesPerSubtype > 0 ? Math.round(b.sums[k] / samplesPerSubtype) : 0;
-        rec[k] = mw;
-        total += mw;
-      }
-
-      if (total > 100) validHours++;
-
-      // Fallback individual hour if live data had a gap
-      if (total <= 100 && fb) {
-        return { ...fb };
-      }
-
-      const loadSamples = b.counts.loadMw || 0;
-      rec.loadMw = loadSamples > 0 ? Math.round(b.sums.loadMw / loadSamples) : total;
-
-      const ren = rec.solarMw + rec.windOnshoreMw + rec.windOffshoreMw + rec.hydroMw + rec.biomassMw;
-      const denom = total || 1;
-      rec.renewableSharePct = Math.round((ren / denom) * 1000) / 10;
-
-      const co2 = SOURCES.reduce((acc, s) => acc + rec[s.key] * EF[s.key], 0) / denom;
-      rec.co2IntensityGPerKwh = Math.round(co2);
-
-      rec.priceEurMwh = b.priceCount > 0
-        ? Math.round((b.priceSum / b.priceCount) * 100) / 100
-        : (fb ? fb.priceEurMwh : 82);
-
-      return rec;
-    });
-
-    if (validHours < 18) throw new Error('Live dataset incomplete');
-    return { hourly, timestamp: new Date(maxTs * 1000) };
-  }
-
   // api.energy-charts.info restricts Browser CORS to https://www.api.energy-charts.info.
   // Only attempt browser live fetch when an explicit local API server (?api=http://127.0.0.1:8787)
   // or same-origin /v1 endpoint is configured; otherwise render ./seed.json cleanly with zero CORS errors.
@@ -349,7 +229,7 @@
     return { hourly: state.seed.hourly[state.country] || [], isLive: false };
   }
 
-  // Smart-Charging Optimizer (contiguous window within 0..23)
+  // Smart-Charging Optimizer: best contiguous window, wrapping midnight like optimalWindow() in the library
   function computeOptimalWindow(hourly, duration, mode) {
     const n = hourly.length;
     const d = Math.max(1, Math.min(duration, n));
@@ -360,45 +240,53 @@
     const maxCo2 = Math.max(...co2Vals);
     const minPrice = Math.min(...priceVals);
     const maxPrice = Math.max(...priceVals);
-    const co2Span = maxCo2 - minCo2 || 1;
-    const priceSpan = maxPrice - minPrice || 1;
+    const co2Span = maxCo2 - minCo2;
+    const priceSpan = maxPrice - minPrice;
 
     // Per-hour objective score (lower is better)
     const hourScores = hourly.map((h) => {
       if (mode === 'greenest') return h.co2IntensityGPerKwh;
       if (mode === 'cheapest') return h.priceEurMwh;
-      const nCo2 = (h.co2IntensityGPerKwh - minCo2) / co2Span;
-      const nPrice = (h.priceEurMwh - minPrice) / priceSpan;
+      const nCo2 = co2Span ? (h.co2IntensityGPerKwh - minCo2) / co2Span : 0;
+      const nPrice = priceSpan ? (h.priceEurMwh - minPrice) / priceSpan : 0;
       return 0.5 * nCo2 + 0.5 * nPrice;
     });
 
     let bestStart = 0;
     let bestScore = Infinity;
 
-    for (let start = 0; start <= n - d; start++) {
+    for (let start = 0; start < n; start++) {
       let sum = 0;
-      for (let i = 0; i < d; i++) sum += hourScores[start + i];
+      for (let i = 0; i < d; i++) sum += hourScores[(start + i) % n];
       const mean = sum / d;
-      if (mean < bestScore) {
+      if (mean < bestScore - 1e-9) {
         bestScore = mean;
         bestStart = start;
       }
     }
 
-    const slice = hourly.slice(bestStart, bestStart + d);
+    const slice = Array.from({ length: d }, (_, i) => hourly[(bestStart + i) % n]);
     const meanCo2 = slice.reduce((a, h) => a + h.co2IntensityGPerKwh, 0) / d;
     const meanPrice = slice.reduce((a, h) => a + h.priceEurMwh, 0) / d;
     const meanRen = slice.reduce((a, h) => a + h.renewableSharePct, 0) / d;
 
     return {
       start: bestStart,
-      end: bestStart + d, // exclusive hour (1..24)
+      end: (bestStart + d) % n, // exclusive end hour; 0 means midnight
       duration: d,
+      wraps: bestStart + d > n,
+      contains: (h) => ((h - bestStart + n) % n) < d,
       meanCo2,
       meanPrice,
       meanRen,
       hourScores,
     };
+  }
+
+  // "06:00 – 24:00" for a window that ends at midnight, "22:00 – 02:00" for one that crosses it
+  function windowLabel(opt, sep) {
+    const end = opt.end === 0 && !opt.wraps ? '24:00' : fmtHour(opt.end);
+    return `${fmtHour(opt.start)}${sep}${end}`;
   }
 
   // Render Country Selector
@@ -513,8 +401,7 @@
     $('opt-mode-badge').style.color = meta.accent;
     $('opt-mode-badge').style.borderColor = meta.accent;
 
-    const endLabel = opt.end === 24 ? '24:00' : fmtHour(opt.end);
-    const windowStr = `${fmtHour(opt.start)} – ${endLabel}`;
+    const windowStr = windowLabel(opt, ' – ');
     $('opt-window-time').textContent = windowStr;
     $('opt-window-time').style.color = meta.accent;
     $('chart-window-tag').textContent = `OPTIMAL: ${windowStr}`;
@@ -558,7 +445,7 @@
       const bar = document.createElement('div');
       const norm = (sc - minS) / span;
       const pct = Math.round(18 + norm * 82);
-      const inWin = h >= opt.start && h < opt.end;
+      const inWin = opt.contains(h);
       bar.className = `score-bar${inWin ? ' in-window' : ''}`;
       bar.style.height = `${pct}%`;
       bar.title = `${fmtHour(h)} · CO₂ ${hourly[h].co2IntensityGPerKwh} g/kWh · €${hourly[h].priceEurMwh.toFixed(1)}/MWh`;
@@ -650,16 +537,22 @@
 
     // Optimal Charging Window Highlight Band
     const stepPx = plotW / 23;
-    const winX1 = Math.max(pad.left, xFor(opt.start) - stepPx * 0.35);
-    const winX2 = Math.min(pad.left + plotW, xFor(opt.end - 1) + stepPx * 0.35);
-    const winW = Math.max(12, winX2 - winX1);
-    const winCenter = winX1 + winW / 2;
-    const endLbl = opt.end === 24 ? '24:00' : fmtHour(opt.end);
-    const badgeLabel = `OPT ${fmtHour(opt.start)}–${endLbl}`;
+    // A window that crosses midnight is drawn as two bands: start..23 and 0..end-1
+    const lastHour = (opt.start + opt.duration - 1) % 24;
+    const bands = opt.wraps ? [[opt.start, 23], [0, lastHour]] : [[opt.start, lastHour]];
+    const bandRects = bands.map(([from, to]) => {
+      const x1 = Math.max(pad.left, xFor(from) - stepPx * 0.35);
+      const x2 = Math.min(pad.left + plotW, xFor(to) + stepPx * 0.35);
+      return { x: x1, w: Math.max(12, x2 - x1) };
+    });
+    const winCenter = bandRects[0].x + bandRects[0].w / 2;
+    const badgeLabel = `OPT ${windowLabel(opt, '–')}`;
     const badgeW = Math.max(106, badgeLabel.length * 6.8 + 14);
     const badgeX = Math.max(pad.left, Math.min(W - pad.right - badgeW, winCenter - badgeW / 2));
 
-    parts.push(`<rect x="${winX1.toFixed(1)}" y="${pad.top}" width="${winW.toFixed(1)}" height="${plotH}" fill="url(#optGrad)" stroke="${meta.accent}" stroke-width="1.5" stroke-dasharray="4 3"/>`);
+    for (const r of bandRects) {
+      parts.push(`<rect x="${r.x.toFixed(1)}" y="${pad.top}" width="${r.w.toFixed(1)}" height="${plotH}" fill="url(#optGrad)" stroke="${meta.accent}" stroke-width="1.5" stroke-dasharray="4 3"/>`);
+    }
     parts.push(`<rect x="${badgeX.toFixed(1)}" y="7" width="${badgeW.toFixed(1)}" height="20" rx="3" fill="#0B111A" stroke="${meta.accent}" stroke-width="1.2"/>`);
     parts.push(`<text x="${(badgeX + badgeW / 2).toFixed(1)}" y="20.5" text-anchor="middle" fill="${meta.accent}" font-family="ui-monospace,monospace" font-size="10.5" font-weight="700">${badgeLabel}</text>`);
 
@@ -711,7 +604,7 @@
       hoverDot.setAttribute('cy', cy.toFixed(1));
       hoverGroup.setAttribute('visibility', 'visible');
 
-      const inOpt = h >= opt.start && h < opt.end;
+      const inOpt = opt.contains(h);
       const rowsHtml = [...SOURCES].reverse().map((s) => {
         const val = row[s.key] || 0;
         if (val <= 0) return '';
@@ -764,6 +657,7 @@
     const allSources = [...SOURCES].reverse();
     for (const s of allSources) {
       const avg = hourly.reduce((a, r) => a + (r[s.key] || 0), 0) / (hourly.length || 1);
+      if (avg <= 0) continue; // sources this country does not use stay out of the legend
       const item = document.createElement('div');
       item.className = 'legend-item';
       item.innerHTML = `
