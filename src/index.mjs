@@ -288,7 +288,11 @@ export const SMARD_FILTERS = {
   1226: 'hydroMw',
   4066: 'biomassMw',
   4071: 'gasMw',
+  1227: 'otherMw', // "Sonstige Konventionelle"
+  1228: 'biomassMw', // "Sonstige Erneuerbare": mostly landfill, sewage and mine gas, geothermal
 };
+/** Every SMARD region publishes solar: its index names the current weekly file. */
+const SMARD_INDEX_FILTER = 4068;
 
 /** Parse a SMARD chart_data series ({series:[[ms, value|null],...]}) → [{ts(sec), value}] */
 export function parseSmardSeries(json) {
@@ -307,9 +311,28 @@ async function smardSeries(filter, region, opts, sharedStamp) {
   }
   // The stamp comes from upstream and becomes part of the next URL.
   if (!Number.isSafeInteger(last) || last < 0) throw new EnergyGridError('SMARD index malformed', 'parse_error', 502);
-  const data = parseSmardSeries(await safeFetchJson(`${base}/${filter}_${region}_hour_${last}.json`, opts));
+  let json;
+  try {
+    json = await safeFetchJson(`${base}/${filter}_${region}_hour_${last}.json`, opts);
+  } catch (err) {
+    // A region does not publish every source (AT has no lignite and no offshore wind). Only a source
+    // without any index counts as absent; a missing weekly file of an existing source stays an error.
+    if (err?.upstreamStatus === 404 && sharedStamp && !(await smardPublishes(base, opts))) return null;
+    throw err;
+  }
+  const data = parseSmardSeries(json);
   if (!data.length) throw new EnergyGridError(`SMARD series empty for ${filter}`, 'parse_error', 502);
   return data;
+}
+
+async function smardPublishes(base, opts) {
+  try {
+    const idx = await safeFetchJson(`${base}/index_hour.json`, opts);
+    return Array.isArray(idx?.timestamps) && idx.timestamps.length > 0;
+  } catch (err) {
+    if (err?.upstreamStatus === 404) return false;
+    throw err;
+  }
 }
 
 /**
@@ -345,15 +368,21 @@ export async function fetchSmardMix(region, opts = {}) {
   const smardOpts = { ...opts, timeoutMs: opts.timeoutMs ?? 8000 };
   const entries = Object.entries(SMARD_FILTERS);
   const isDefaultFetch = !opts.fetchImpl || opts.fetchImpl === globalThis.fetch;
-  const load = async (stamp) => alignSmardSeries(await Promise.all(entries.map(([f]) => smardSeries(f, region, smardOpts, stamp))));
+  let keys = [];
+  const load = async (stamp) => {
+    const all = await Promise.all(entries.map(([f]) => smardSeries(f, region, smardOpts, stamp)));
+    const present = entries.map(([, key], i) => ({ key, rows: all[i] })).filter((e) => e.rows);
+    if (!present.length) throw new EnergyGridError(`SMARD publishes no series for ${printable(region)}`, 'parse_error', 502);
+    keys = present.map((e) => e.key);
+    return alignSmardSeries(present.map((e) => e.rows));
+  };
   let aligned;
   if (isDefaultFetch) {
     // Weekly files start Monday 00:00 Europe/Berlin: guessing the stamp saves the index round trip.
     try { aligned = await load(berlinMondayMs()); } catch { aligned = null; }
   }
   if (!aligned) {
-    const [firstFilter] = entries[0];
-    const idx = await safeFetchJson(`https://www.smard.de/app/chart_data/${firstFilter}/${region}/index_hour.json`, smardOpts);
+    const idx = await safeFetchJson(`https://www.smard.de/app/chart_data/${SMARD_INDEX_FILTER}/${region}/index_hour.json`, smardOpts);
     const stamps = idx?.timestamps;
     if (!Array.isArray(stamps) || !stamps.length) throw new EnergyGridError('SMARD index empty', 'parse_error', 502);
     // Right after a week starts the newest file can still be empty for some sources: then the week before counts.
@@ -367,7 +396,7 @@ export async function fetchSmardMix(region, opts = {}) {
     if (!aligned) throw lastErr;
   }
   const mix = Object.fromEntries(SOURCE_KEYS.map((k) => [k, 0]));
-  entries.forEach(([, key], i) => { mix[key] += Math.max(0, Math.round(aligned.values[i])); });
+  keys.forEach((key, i) => { mix[key] += Math.max(0, Math.round(aligned.values[i])); });
   return { mix, ts: aligned.ts };
 }
 

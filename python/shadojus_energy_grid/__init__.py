@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -83,7 +84,11 @@ SMARD_FILTERS: Dict[int, str] = {
     1226: "hydroMw",
     4066: "biomassMw",
     4071: "gasMw",
+    1227: "otherMw",  # "Sonstige Konventionelle"
+    1228: "biomassMw",  # "Sonstige Erneuerbare": mostly landfill, sewage and mine gas, geothermal
 }
+# Every SMARD region publishes solar: its index names the current weekly file.
+_SMARD_INDEX_FILTER = 4068
 
 _EC_PATTERNS = (
     (re.compile(r"^solar", re.I), "solarMw"),
@@ -209,8 +214,7 @@ def _price_stats(values: Sequence[float]) -> Dict[str, float]:
 
 
 def _fetch_smard_mix(region: str, timeout_sec: float = 8.0) -> Tuple[Dict[str, int], int]:
-    first_filter = next(iter(SMARD_FILTERS))
-    idx = _fetch_json(f"https://www.smard.de/app/chart_data/{first_filter}/{region}/index_hour.json", timeout_sec)
+    idx = _fetch_json(f"https://www.smard.de/app/chart_data/{_SMARD_INDEX_FILTER}/{region}/index_hour.json", timeout_sec)
     stamps = idx.get("timestamps") or []
     if not stamps:
         raise ValueError("SMARD index empty")
@@ -219,12 +223,28 @@ def _fetch_smard_mix(region: str, timeout_sec: float = 8.0) -> Tuple[Dict[str, i
     if type(last) is not int or last < 0:
         raise ValueError("SMARD index malformed")
 
-    def _one(item: Tuple[int, str]) -> Dict[int, float]:
+    def _publishes(flt: int) -> bool:
+        try:
+            own = _fetch_json(f"https://www.smard.de/app/chart_data/{flt}/{region}/index_hour.json", timeout_sec)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return False
+            raise
+        return bool(own.get("timestamps"))
+
+    def _one(item: Tuple[int, str]) -> Optional[Dict[int, float]]:
         flt, _key = item
-        data = _fetch_json(
-            f"https://www.smard.de/app/chart_data/{flt}/{region}/{flt}_{region}_hour_{last}.json",
-            timeout_sec,
-        )
+        try:
+            data = _fetch_json(
+                f"https://www.smard.de/app/chart_data/{flt}/{region}/{flt}_{region}_hour_{last}.json",
+                timeout_sec,
+            )
+        except urllib.error.HTTPError as exc:
+            # A region does not publish every source (AT has no lignite and no offshore wind). Only a
+            # source without any index counts as absent; a missing weekly file stays an error.
+            if exc.code == 404 and not _publishes(flt):
+                return None
+            raise
         pts = {
             int(p[0] // 1000): float(p[1])
             for p in (data.get("series") or [])
@@ -235,14 +255,18 @@ def _fetch_smard_mix(region: str, timeout_sec: float = 8.0) -> Tuple[Dict[str, i
         return pts
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        series = list(pool.map(_one, list(SMARD_FILTERS.items())))
+        loaded = list(pool.map(_one, list(SMARD_FILTERS.items())))
+    present = [(key, pts) for key, pts in zip(SMARD_FILTERS.values(), loaded) if pts is not None]
+    if not present:
+        raise ValueError(f"SMARD publishes no series for {_printable(region)}")
+    series = [pts for _key, pts in present]
     # Sources report at different times: take the newest hour that every series has.
     common = set(series[0]).intersection(*series[1:])
     if not common:
         raise ValueError("SMARD series share no common hour")
     ts = max(common)
     mix: Dict[str, int] = {k: 0 for k in SOURCE_KEYS}
-    for key, pts in zip(SMARD_FILTERS.values(), series):
+    for key, pts in present:
         mix[key] += max(0, int(_round_half_up(pts[ts])))
     return mix, ts
 
