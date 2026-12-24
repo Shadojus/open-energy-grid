@@ -7,15 +7,16 @@ import * as core from './index.mjs';
 export const PROTOCOL_VERSION = '2024-11-05';
 const country = { type: 'string', description: 'Country code (DE, AT, CH, FR, NO, SE, DK, NL, ES, PL) or bidding zone (DE-LU, NO1, NO2, DK1, DK2, SE3, etc.)' };
 export const TOOLS = [
-  { name: 'get_grid_mix', description: 'Generation mix (MW), renewable share and CO2 intensity (g/kWh) for a country.', inputSchema: { type: 'object', properties: { country, live: { type: 'boolean' } }, required: ['country'] } },
-  { name: 'get_spot_prices', description: 'Day-ahead spot prices in EUR/MWh for a bidding zone.', inputSchema: { type: 'object', properties: { zone: country, live: { type: 'boolean' } }, required: ['zone'] } },
-  { name: 'optimal_window', description: 'Best contiguous smart-charging window in the next 24h.', inputSchema: { type: 'object', properties: { country, durationHours: { type: 'integer', minimum: 1, maximum: 24 }, mode: { enum: ['greenest', 'cheapest', 'balanced'] } }, required: ['country'] } },
-  { name: 'chargers_near', description: 'Public fast-charging hubs near a coordinate (curated offline dataset).', inputSchema: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' }, radiusKm: { type: 'number' }, minKw: { type: 'number' } }, required: ['lat', 'lng'] } },
+  { name: 'get_grid_mix', description: 'Generation mix (MW), renewable share and CO2 intensity (g/kWh) for a country. live=true asks Energy-Charts/SMARD; otherwise, or when live fails (fallback=true), the answer is an illustrative typical-day seed profile, not a measurement.', inputSchema: { type: 'object', properties: { country, live: { type: 'boolean' }, hour: { type: 'integer', minimum: 0, maximum: 23, description: 'UTC hour of the seed profile (default: current UTC hour)' } }, required: ['country'] } },
+  { name: 'get_spot_prices', description: 'Day-ahead spot prices in EUR/MWh for a bidding zone. live=true asks Energy-Charts; otherwise, or when live fails (fallback=true), an illustrative typical-day seed curve (UTC hours).', inputSchema: { type: 'object', properties: { zone: country, live: { type: 'boolean' } }, required: ['zone'] } },
+  { name: 'optimal_window', description: 'Best contiguous smart-charging window over the typical-day seed profile (illustrative, not a forecast). Hours are UTC and the window may wrap midnight.', inputSchema: { type: 'object', properties: { country, durationHours: { type: 'integer', minimum: 1, maximum: 24 }, mode: { enum: ['greenest', 'cheapest', 'balanced'] } }, required: ['country'] } },
+  { name: 'chargers_near', description: 'Sample fast-charging hubs near a coordinate from the bundled illustrative seed (approximate locations, not a verified registry).', inputSchema: { type: 'object', properties: { lat: { type: 'number' }, lng: { type: 'number' }, radiusKm: { type: 'number' }, minKw: { type: 'number' } }, required: ['lat', 'lng'] } },
 ];
 
-async function callTool(name, a = {}) {
+async function callTool(name, args) {
+  const a = args !== null && typeof args === 'object' && !Array.isArray(args) ? args : {};
   switch (name) {
-    case 'get_grid_mix': return core.getGridMix(a.country, { live: !!a.live });
+    case 'get_grid_mix': return core.getGridMix(a.country, { live: !!a.live, hour: a.hour ?? undefined });
     case 'get_spot_prices': return core.getSpotPrices(a.zone, { live: !!a.live });
     case 'optimal_window': return core.optimalWindow(a.country, { durationHours: a.durationHours ?? 3, mode: a.mode ?? 'greenest' });
     case 'chargers_near': return core.chargersNear(a.lat, a.lng, { radiusKm: a.radiusKm ?? 25, minKw: a.minKw ?? 50 });
@@ -34,7 +35,7 @@ export async function handle(msg) {
   const err = (code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });
   try {
     switch (method) {
-      case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'open-energy-grid', version: '0.1.0' } });
+      case 'initialize': return ok({ protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'open-energy-grid', version: core.VERSION } });
       case 'ping': return ok({});
       case 'tools/list': return ok({ tools: TOOLS });
       case 'tools/call': {

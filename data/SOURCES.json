@@ -9,8 +9,8 @@
       "endpoints": ["/public_power?country={cc}", "/price?bzn={bzn}"],
       "liveSupported": true,
       "license": "CC BY 4.0",
-      "attribution": "Bundesnetzagentur | SMARD.de / Fraunhofer ISE, energy-charts.info, CC BY 4.0",
-      "provides": ["generation mix (DE, AT, CH, FR, NO, SE, NL, ES, PL)", "day-ahead spot prices (DE-LU, AT, CH, FR, NO1..NO5, SE1..SE4, DK1..DK2, NL, ES, PL)"]
+      "attribution": "Fraunhofer ISE, energy-charts.info, CC BY 4.0",
+      "provides": ["generation mix (DE, AT, CH, FR, NO, SE, DK, NL, ES, PL)", "day-ahead spot prices (DE-LU, AT, CH, FR, NO1..NO5, SE1..SE4, DK1..DK2, NL, ES, PL)"]
     },
     {
       "id": "smard",
@@ -44,15 +44,26 @@
       "provides": ["offline POI JSON schema parser (parseOpenChargeMap)"]
     },
     {
+      "id": "owid-ember",
+      "name": "Our World in Data energy dataset (electricity data: Ember; Energy Institute Statistical Review of World Energy)",
+      "homepage": "https://github.com/owid/energy-data",
+      "liveSupported": false,
+      "mode": "offline-snapshot",
+      "file": "data/world-grids.json.gz",
+      "license": "CC BY 4.0",
+      "attribution": "Ember; Energy Institute - Statistical Review of World Energy; processed by Our World in Data, CC BY 4.0",
+      "provides": ["annual electricity profiles for 214 countries: generation (TWh), mix by source (%), renewable share, carbon intensity, 12-year history (listWorldGrids, getWorldGrid)"]
+    },
+    {
       "id": "seed",
-      "name": "Bundled synthetic seed & curated EV fast-charging hubs",
+      "name": "Bundled synthetic seed & sample EV fast-charging hubs",
       "liveSupported": false,
       "mode": "offline-seed",
       "license": "CC0-1.0",
-      "attribution": "open-energy-grid illustrative grid profiles & curated offline European EV fast-charging hub dataset",
-      "provides": ["offline fallback: 10 countries x 24h curves, 80 curated offline EV fast-charging hubs"]
+      "attribution": "open-energy-grid illustrative typical-day grid profiles & sample EV fast-charging hubs",
+      "provides": ["offline fallback: 10 countries x 24h typical-day curves (hours in UTC, not measurements)", "80 sample EV fast-charging hubs with approximate city-level coordinates and synthetic stall counts (not a verified registry, not for navigation)"]
     }
   ],
   "allowlist": ["api.energy-charts.info", "www.smard.de"],
-  "emissionFactorsGPerKwh": { "solar": 41, "windOnshore": 11, "windOffshore": 12, "hydro": 24, "biomass": 230, "nuclear": 12, "gas": 490, "coal": 820, "basis": "IPCC AR5 lifecycle medians" }
+  "emissionFactorsGPerKwh": { "solar": 41, "windOnshore": 11, "windOffshore": 12, "hydro": 24, "biomass": 230, "nuclear": 12, "gas": 490, "coal": 820, "oil": 650, "other": 350, "basis": "IPCC AR5 lifecycle medians (WG3 Annex III); oil and other (waste, unspecified) have no IPCC median and use working values" }
 }

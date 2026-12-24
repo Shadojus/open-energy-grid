@@ -275,6 +275,68 @@ class TestEnergyGridCore(unittest.TestCase):
         self.assertTrue(res["live"])
         self.assertEqual((res["solarMw"], res["gasMw"]), (110, 310))
 
+    def test_mix_counts_oil_and_other_not_storage(self):
+        import shadojus_energy_grid as pkg
+
+        payload = {
+            "unix_seconds": [1700000000],
+            "production_types": [
+                {"name": "Solar", "data": [100]},
+                {"name": "Fossil oil", "data": [50]},
+                {"name": "Fossil oil shale", "data": [25]},
+                {"name": "Waste", "data": [15]},
+                {"name": "Others", "data": [10]},
+                {"name": "Hydro pumped storage", "data": [400]},
+                {"name": "Cross border electricity trading", "data": [900]},
+                {"name": "Load", "data": [5000]},
+            ],
+        }
+        original = pkg._fetch_json
+        pkg._fetch_json = lambda *_: payload
+        pkg._LIVE_CACHE.clear()
+        try:
+            res = pkg.get_grid_mix("DE", live=True)
+        finally:
+            pkg._fetch_json = original
+            pkg._LIVE_CACHE.clear()
+        self.assertEqual((res["oilMw"], res["otherMw"], res["totalMw"]), (75, 25, 200))
+        self.assertEqual(res["renewableSharePct"], 50.0)
+        self.assertEqual(res["co2IntensityGPerKwh"], 308)
+
+    def test_smard_mix_uses_one_common_hour(self):
+        import shadojus_energy_grid as pkg
+
+        hour, t0 = 3600000, 1700000000000
+
+        def fake(url, *_):
+            if url.endswith("index_hour.json"):
+                return {"timestamps": [t0]}
+            ahead = "/4068/" in url
+            return {"series": [[t0, 100], [t0 + hour, 200], [t0 + 2 * hour, 999 if ahead else None]]}
+
+        original = pkg._fetch_json
+        pkg._fetch_json = fake
+        try:
+            mix, ts = pkg._fetch_smard_mix("DE")
+        finally:
+            pkg._fetch_json = original
+        self.assertEqual(ts, (t0 + hour) // 1000)
+        self.assertEqual((mix["solarMw"], mix["coalMw"]), (200, 400))
+
+    def test_rounding_and_messages_match_the_node_library(self):
+        import shadojus_energy_grid as pkg
+
+        self.assertEqual(pkg._round_half_up(2.5), 3)
+        self.assertEqual(pkg._round_half_up(0.125, 2), 0.13)
+        self.assertEqual(pkg.summarize({"solarMw": 1, "coalMw": 1})["co2IntensityGPerKwh"], 431)
+        with self.assertRaises(ValueError) as ctx:
+            pkg.resolve_zone("ZZ\x1b[31m" + "A" * 80)
+        self.assertNotIn("\x1b", str(ctx.exception))
+        self.assertIn("NO1..NO5", str(ctx.exception))
+        with self.assertRaises(ValueError):
+            pkg.get_grid_mix("DE", hour=24, live=True)
+        self.assertEqual(len(pkg.SOURCE_KEYS), 10)
+
 
 if __name__ == "__main__":
     unittest.main()

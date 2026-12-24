@@ -441,3 +441,145 @@ test('live mix skips partial newest rows', async () => {
   assert.equal(d.gasMw, 310);
   assert.equal(d.timestamp, new Date(1700000900 * 1000).toISOString());
 });
+
+test('consistency: one version on every surface', async () => {
+  const { readFileSync } = await import('node:fs');
+  const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+  assert.equal(core.VERSION, pkg.version);
+  const out = [];
+  await runCli(['--version'], (s) => out.push(s));
+  assert.equal(out.pop(), pkg.version);
+  assert.equal((await handleMcp({ jsonrpc: '2.0', id: 1, method: 'initialize' })).result.serverInfo.version, pkg.version);
+  assert.equal(openapi().info.version, pkg.version);
+  assert.match(readFileSync(join(root, 'python', 'pyproject.toml'), 'utf8'), new RegExp(`^version = "${pkg.version}"$`, 'm'));
+  assert.match(readFileSync(join(root, 'python', 'shadojus_energy_grid', '__init__.py'), 'utf8'), new RegExp(`^__version__ = "${pkg.version}"$`, 'm'));
+});
+
+test('consistency: seed copies, generator, emission factors and average prices agree', async () => {
+  const { readFileSync } = await import('node:fs');
+  const main = readFileSync(join(root, 'data', 'seed.json'), 'utf8');
+  assert.equal(readFileSync(join(root, 'docs', 'seed.json'), 'utf8'), main);
+  assert.equal(readFileSync(join(root, 'python', 'shadojus_energy_grid', 'seed.json'), 'utf8'), main);
+  const s = core.seed();
+  for (const [cc, c] of Object.entries(s.countries)) {
+    const mean = s.hourly[cc].reduce((a, e) => a + e.priceEurMwh, 0) / 24;
+    assert.ok(Math.abs(mean - c.avgPriceEurMwh) < 0.05, `${cc}: curve mean ${mean} vs stated ${c.avgPriceEurMwh}`);
+    for (const e of s.hourly[cc]) {
+      const sum = core.summarize(e);
+      assert.equal(sum.co2IntensityGPerKwh, e.co2IntensityGPerKwh, `${cc} h${e.hour} co2`);
+      assert.equal(sum.renewableSharePct, e.renewableSharePct, `${cc} h${e.hour} renewable share`);
+    }
+  }
+  const ef = core.listSources().emissionFactorsGPerKwh;
+  for (const k of core.SOURCE_KEYS) assert.equal(ef[k.replace(/Mw$/, '')], core.EMISSION_FACTORS[k], k);
+  const py = readFileSync(join(root, 'python', 'shadojus_energy_grid', '__init__.py'), 'utf8');
+  const docs = readFileSync(join(root, 'docs', 'app.js'), 'utf8');
+  for (const k of core.SOURCE_KEYS) {
+    assert.match(py, new RegExp(`"${k}": ${core.EMISSION_FACTORS[k]},`), `python factor ${k}`);
+    assert.match(docs, new RegExp(`${k}: ${core.EMISSION_FACTORS[k]},`), `docs factor ${k}`);
+  }
+});
+
+test('mix counts oil and unspecified generation, not storage or trading', async () => {
+  const payload = {
+    unix_seconds: [1700000000],
+    production_types: [
+      { name: 'Solar', data: [100] },
+      { name: 'Fossil oil', data: [50] },
+      { name: 'Fossil oil shale', data: [25] },
+      { name: 'Waste', data: [15] },
+      { name: 'Others', data: [10] },
+      { name: 'Hydro pumped storage', data: [400] },
+      { name: 'Hydro pumped storage consumption', data: [-300] },
+      { name: 'Cross border electricity trading', data: [900] },
+      { name: 'Load', data: [5000] },
+      { name: 'Residual load', data: [4000] },
+      { name: 'Renewable share of load', data: [40] },
+    ],
+  };
+  const d = await core.getGridMix('DE', { live: true, fetchImpl: async () => ({ ok: true, status: 200, async json() { return payload; } }) });
+  assert.equal(d.oilMw, 75);
+  assert.equal(d.otherMw, 25);
+  assert.equal(d.totalMw, 200);
+  assert.equal(d.renewableSharePct, 50);
+  assert.equal(d.co2IntensityGPerKwh, Math.round((100 * 41 + 75 * 650 + 25 * 350) / 200));
+});
+
+test('hour: validated on every surface, never silently replaced by the clock', async () => {
+  await assert.rejects(core.getGridMix('DE', { hour: 24 }), /hour must be an integer 0\.\.23/);
+  await assert.rejects(core.getGridMix('DE', { hour: 5.5 }), /hour must be an integer/);
+  await assert.rejects(core.getGridMix('DE', { hour: '5' }), /hour must be an integer/);
+  assert.equal((await core.getGridMix('DE', { hour: 0 })).hour, 0);
+  const out = [];
+  await runCli(['grid', 'DE', '--hour', '7'], (s) => out.push(s));
+  assert.equal(JSON.parse(out.pop()).hour, 7);
+  await assert.rejects(runCli(['grid', 'DE', '--hour', 'x'], () => {}), /hour must be an integer/);
+  await runCli(['countries'], (s) => out.push(s));
+  assert.equal(JSON.parse(out.pop()).length, 10);
+  const viaMcp = await handleMcp({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'get_grid_mix', arguments: { country: 'DE', hour: 7 } } });
+  assert.equal(JSON.parse(viaMcp.result.content[0].text).hour, 7);
+  const nullArgs = await handleMcp({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'get_grid_mix', arguments: null } });
+  assert.equal(nullArgs.result.isError, true);
+  assert.match(nullArgs.result.content[0].text, /unknown country/);
+
+  const srv = createApp({});
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    assert.equal((await (await fetch(`${base}/v1/grid/DE?hour=7`)).json()).hour, 7);
+    assert.equal((await fetch(`${base}/v1/grid/DE?hour=`)).status, 400);
+    assert.equal((await fetch(`${base}/v1/grid/DE?hour=24`)).status, 400);
+    assert.equal((await fetch(`${base}/v1/optimal-window?country=DE&durationHours=`)).status, 400);
+    assert.equal((await (await fetch(`${base}/v1/optimal-window?country=DE&hours=5`)).json()).durationHours, 5);
+    assert.equal((await (await fetch(`${base}/v1/countries`)).json()).length, 10);
+    const spec = await (await fetch(`${base}/openapi.json`)).json();
+    assert.ok(spec.paths['/v1/countries']);
+    assert.ok(spec.paths['/v1/grid/{country}'].get.parameters.some((p) => p.name === 'hour'));
+  } finally { srv.close(); }
+});
+
+test('SMARD: the mix never adds up different hours', async () => {
+  const H = 3600_000, t0 = 1700000000000;
+  const fetchImpl = async (u) => {
+    if (u.endsWith('index_hour.json')) return Response.json({ timestamps: [t0] });
+    // Solar (4068) already has the newest hour, everything else is one hour behind.
+    const ahead = u.includes('/4068/');
+    return Response.json({ series: [[t0, 100], [t0 + H, 200], [t0 + 2 * H, ahead ? 999 : null]] });
+  };
+  const { mix, ts } = await core.fetchSmardMix('DE', { fetchImpl });
+  assert.equal(ts, (t0 + H) / 1000);
+  assert.equal(mix.solarMw, 200);
+  assert.equal(mix.coalMw, 400); // two coal filters, both from the same hour
+  assert.throws(() => core.alignSmardSeries([[{ ts: 1, value: 1 }], [{ ts: 2, value: 1 }]]), /no common hour/);
+});
+
+test('world catalog: documented source, lookups by ISO-2 and ISO-3', () => {
+  const wg = core.loadWorldGrids();
+  assert.equal(wg.count, wg.countries.length);
+  assert.equal(core.getWorldGrid('de').en, 'Germany');
+  assert.equal(core.getWorldGrid('DEU').c, 'DE');
+  assert.equal(core.getWorldGrid('??'), null);
+  assert.ok(core.listWorldGrids({ continent: 'EU' }).length > 30);
+  assert.ok(core.listSources().sources.some((s) => s.id === 'owid-ember' && s.license === 'CC BY 4.0'));
+});
+
+test('docs dashboard: window wraps midnight like the library, no dead parser', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(join(root, 'docs', 'app.js'), 'utf8');
+  assert.doesNotMatch(src, /parseEnergyChartsLive|classifyProductionType/);
+  const fnSrc = src.match(/function computeOptimalWindow\(hourly, duration, mode\) \{[\s\S]*?\n  \}/)[0];
+  const compute = new Function(`${fnSrc}; return computeOptimalWindow;`)();
+  for (const cc of Object.keys(core.seed().hourly)) {
+    for (const mode of core.MODES) for (const d of [1, 3, 6, 11, 24]) {
+      const lib = core.optimalWindow(cc, { durationHours: d, mode });
+      const ui = compute(core.seed().hourly[cc], d, mode);
+      assert.equal(ui.start, lib.startHour, `${cc} ${mode} ${d}h start`);
+      assert.equal(ui.end, lib.endHour, `${cc} ${mode} ${d}h end`);
+      assert.equal(Math.round(ui.meanCo2), lib.avgCo2GPerKwh);
+    }
+  }
+  const flat = Array.from({ length: 24 }, (_, hour) => ({ hour, co2IntensityGPerKwh: hour >= 22 || hour < 2 ? 10 : 500, priceEurMwh: 50, renewableSharePct: 50 }));
+  const w = compute(flat, 4, 'greenest');
+  assert.deepEqual([w.start, w.end, w.wraps], [22, 2, true]);
+  assert.ok(w.contains(23) && w.contains(1) && !w.contains(2) && !w.contains(21));
+});

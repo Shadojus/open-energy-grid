@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import urllib.parse
 import urllib.request
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 SOURCE_KEYS = (
     "solarMw",
@@ -22,6 +22,8 @@ SOURCE_KEYS = (
     "nuclearMw",
     "gasMw",
     "coalMw",
+    "oilMw",
+    "otherMw",
 )
 
 RENEWABLE_KEYS = (
@@ -41,6 +43,9 @@ EMISSION_FACTORS: Dict[str, int] = {
     "nuclearMw": 12,
     "gasMw": 490,
     "coalMw": 820,
+    # No IPCC AR5 median for these two: common working values, see data/SOURCES.json.
+    "oilMw": 650,
+    "otherMw": 350,
 }
 
 MODES = ("greenest", "cheapest", "balanced")
@@ -89,6 +94,8 @@ _EC_PATTERNS = (
     (re.compile(r"nuclear", re.I), "nuclearMw"),
     (re.compile(r"fossil gas|fossil coal-derived gas", re.I), "gasMw"),
     (re.compile(r"hard coal|brown coal|lignite|peat", re.I), "coalMw"),
+    (re.compile(r"fossil oil|oil shale", re.I), "oilMw"),
+    (re.compile(r"waste|others", re.I), "otherMw"),
 )
 
 _SEED_CACHE: Optional[Dict[str, Any]] = None
@@ -110,6 +117,20 @@ def load_seed() -> Dict[str, Any]:
     return _SEED_CACHE
 
 
+def _printable(value: Any, limit: int = 40) -> str:
+    """Caller input echoed in messages: control characters stripped, length capped."""
+    import unicodedata
+
+    text = "" if value is None else str(value)
+    return "".join(ch for ch in text if unicodedata.category(ch)[0] != "C" and unicodedata.category(ch) not in ("Zl", "Zp"))[:limit]
+
+
+def _round_half_up(value: float, digits: int = 0) -> float:
+    """Round like JavaScript's Math.round so that every surface reports the same number."""
+    factor = 10 ** digits
+    return math.floor(value * factor + 0.5) / factor
+
+
 def resolve_zone(country_or_zone: str) -> Tuple[str, str]:
     """Resolve an ISO country code or bidding zone (including NO1..NO5, DK1..DK2, SE1..SE4) to (country, zone)."""
     if not isinstance(country_or_zone, str) or not country_or_zone.strip():
@@ -125,7 +146,9 @@ def resolve_zone(country_or_zone: str) -> Tuple[str, str]:
         if str(meta.get("zone", "")).upper() == key:
             return cc, str(meta["zone"])
     supported = ", ".join(countries.keys())
-    raise ValueError(f"unknown country/zone '{country_or_zone}'. Supported: {supported}")
+    raise ValueError(
+        f"unknown country/zone '{_printable(country_or_zone)}'. Supported: {supported}, DE-LU, NO1..NO5, DK1..DK2, SE1..SE4"
+    )
 
 
 def resolve_country(country_or_zone: str) -> str:
@@ -170,9 +193,9 @@ def summarize(mix: Dict[str, Any]) -> Dict[str, Any]:
     renewable = sum(float(mix.get(k, 0) or 0) for k in RENEWABLE_KEYS)
     co2 = sum(float(mix.get(k, 0) or 0) * EMISSION_FACTORS[k] for k in SOURCE_KEYS)
     return {
-        "totalMw": int(round(total)),
-        "renewableSharePct": round((renewable / total) * 100.0, 1) if total else 0.0,
-        "co2IntensityGPerKwh": int(round(co2 / total)) if total else 0,
+        "totalMw": int(_round_half_up(total)),
+        "renewableSharePct": _round_half_up((renewable / total) * 100.0, 1) if total else 0.0,
+        "co2IntensityGPerKwh": int(_round_half_up(co2 / total)) if total else 0,
     }
 
 
@@ -181,7 +204,7 @@ def _price_stats(values: Sequence[float]) -> Dict[str, float]:
     return {
         "minEurMwh": min(values),
         "maxEurMwh": max(values),
-        "avgEurMwh": round(total / len(values), 2),
+        "avgEurMwh": _round_half_up(total / len(values), 2),
     }
 
 
@@ -196,25 +219,32 @@ def _fetch_smard_mix(region: str, timeout_sec: float = 8.0) -> Tuple[Dict[str, i
     if type(last) is not int or last < 0:
         raise ValueError("SMARD index malformed")
 
-    def _one(item: Tuple[int, str]) -> Tuple[str, int, float]:
-        flt, key = item
+    def _one(item: Tuple[int, str]) -> Dict[int, float]:
+        flt, _key = item
         data = _fetch_json(
             f"https://www.smard.de/app/chart_data/{flt}/{region}/{flt}_{region}_hour_{last}.json",
             timeout_sec,
         )
-        pts = [p for p in (data.get("series") or []) if isinstance(p, list) and len(p) >= 2 and isinstance(p[1], (int, float))]
+        pts = {
+            int(p[0] // 1000): float(p[1])
+            for p in (data.get("series") or [])
+            if isinstance(p, list) and len(p) >= 2 and isinstance(p[1], (int, float)) and not isinstance(p[1], bool)
+        }
         if not pts:
             raise ValueError(f"SMARD series empty for {flt}")
-        ms, val = pts[-1][0], pts[-1][1]
-        return key, int(ms // 1000), float(val)
+        return pts
 
-    mix: Dict[str, int] = {k: 0 for k in SOURCE_KEYS}
-    max_ts = 0
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for key, ts, val in pool.map(_one, list(SMARD_FILTERS.items())):
-            mix[key] += max(0, int(round(val)))
-            max_ts = max(max_ts, ts)
-    return mix, max_ts
+        series = list(pool.map(_one, list(SMARD_FILTERS.items())))
+    # Sources report at different times: take the newest hour that every series has.
+    common = set(series[0]).intersection(*series[1:])
+    if not common:
+        raise ValueError("SMARD series share no common hour")
+    ts = max(common)
+    mix: Dict[str, int] = {k: 0 for k in SOURCE_KEYS}
+    for key, pts in zip(SMARD_FILTERS.values(), series):
+        mix[key] += max(0, int(_round_half_up(pts[ts])))
+    return mix, ts
 
 
 def _latest_complete_row(ptypes: List[Dict[str, Any]], rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
@@ -246,6 +276,13 @@ def get_grid_mix(
     cc, zone = resolve_zone(country)
     seed = load_seed()
     live_error: Optional[str] = None
+    # Validate before any network call. Omitted means the current UTC hour.
+    if hour is None:
+        h = datetime.now(timezone.utc).hour
+    else:
+        if isinstance(hour, bool) or not isinstance(hour, int) or hour < 0 or hour > 23:
+            raise ValueError("hour must be an integer in 0..23")
+        h = hour
 
     if live:
         cache_key = f"grid:{cc}:{zone}"
@@ -272,7 +309,7 @@ def get_grid_mix(
                 rows.append(row)
             chosen = _latest_complete_row(ptypes, rows)
             if chosen:
-                mix_live = {k: int(round(chosen[k])) for k in SOURCE_KEYS}
+                mix_live = {k: int(_round_half_up(chosen[k])) for k in SOURCE_KEYS}
                 out_live = {
                     "country": cc,
                     "zone": zone,
@@ -315,15 +352,8 @@ def get_grid_mix(
 
         live_error = "; ".join(errors) or f"live public_power unavailable for {cc}"
 
-    if hour is None:
-        h = datetime.now(timezone.utc).hour
-    else:
-        if isinstance(hour, bool) or not isinstance(hour, int) or hour < 0 or hour > 23:
-            raise ValueError("hour must be an integer in 0..23")
-        h = hour
-
     entry = seed["hourly"][cc][h]
-    mix = {k: entry[k] for k in SOURCE_KEYS}
+    mix = {k: entry.get(k, 0) for k in SOURCE_KEYS}
     summary = summarize(mix)
     result: Dict[str, Any] = {
         "country": cc,
@@ -466,7 +496,7 @@ def optimal_window(
     avg_co2 = window_mean(co2, best_start)
     avg_price = window_mean(prices, best_start)
     worst_co2 = max(window_mean(co2, s) for s in range(24))
-    co2_saving_pct = round(((worst_co2 - avg_co2) / worst_co2) * 100.0, 1) if worst_co2 else 0.0
+    co2_saving_pct = _round_half_up(((worst_co2 - avg_co2) / worst_co2) * 100.0, 1) if worst_co2 else 0.0
 
     return {
         "country": cc,
@@ -475,8 +505,8 @@ def optimal_window(
         "startHour": best_start,
         "endHour": (best_start + duration_hours) % 24,
         "hoursUtc": [(best_start + i) % 24 for i in range(duration_hours)],
-        "avgCo2GPerKwh": int(round(avg_co2)),
-        "avgPriceEurMwh": round(avg_price, 2),
+        "avgCo2GPerKwh": int(_round_half_up(avg_co2)),
+        "avgPriceEurMwh": _round_half_up(avg_price, 2),
         "co2SavingVsWorstPct": co2_saving_pct,
         "source": "custom" if curve is not None else "seed",
     }
@@ -520,7 +550,7 @@ def chargers_near(
 
     results: List[Dict[str, Any]] = []
     for charger in pool:
-        dist = round(haversine_km(lat_f, lng_f, float(charger["lat"]), float(charger["lng"])), 2)
+        dist = _round_half_up(haversine_km(lat_f, lng_f, float(charger["lat"]), float(charger["lng"])), 2)
         if dist <= radius_f and float(charger["maxKw"]) >= min_kw_f:
             item = dict(charger)
             item["distanceKm"] = dist
