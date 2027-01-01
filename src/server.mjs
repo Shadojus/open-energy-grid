@@ -15,6 +15,14 @@ function intParam(q, name) {
   return Number(raw);
 }
 
+function numParam(q, name, fallback) {
+  if (!q.has(name)) return fallback;
+  const raw = q.get(name).trim();
+  const n = Number(raw);
+  if (raw === '' || !Number.isFinite(n)) throw new core.EnergyGridError(`${name} must be a number`);
+  return n;
+}
+
 /** Rate-limit key: IPv4 as-is, IPv6 collapsed to its /64. */
 export function rateKey(ip = '') {
   ip = ip.replace(/^::ffff:/i, '');
@@ -113,7 +121,7 @@ export function createApp({ rateLimit = { limit: 60, windowMs: 60_000 }, fetchIm
       if (!q.has('lat') || !q.has('lng') || q.get('lat').trim() === '' || q.get('lng').trim() === '') {
         throw new core.EnergyGridError('lat and lng are required');
       }
-      const results = core.chargersNear(q.get('lat'), q.get('lng'), { radiusKm: q.has('radiusKm') ? Number(q.get('radiusKm')) : 25, minKw: q.has('minKw') ? Number(q.get('minKw')) : 50 });
+      const results = core.chargersNear(q.get('lat'), q.get('lng'), { radiusKm: numParam(q, 'radiusKm', 25), minKw: numParam(q, 'minKw', 50) });
       return { body: { count: results.length, results } };
     }
     throw new core.EnergyGridError('not found', 'not_found', 404);

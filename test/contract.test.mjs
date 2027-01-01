@@ -606,3 +606,41 @@ test('SMARD: a region without lignite and offshore wind still answers; other sou
   };
   await assert.rejects(core.fetchSmardMix('DE', { fetchImpl: gap }), /upstream 404/);
 });
+
+test('CLI rejects missing option values and server rejects empty minKw instead of coercing to 1 or 0', async () => {
+  for (const args of [
+    ['grid', 'DE', '--hour'],
+    ['grid', 'DE', '--hour', '--live'],
+    ['optimal-window', 'DE', '--hours'],
+    ['chargers', '52.52,13.405', '--radius'],
+    ['chargers', '52.52,13.405', '--min-kw'],
+    ['serve', '--port'],
+  ]) {
+    await assert.rejects(runCli(args, () => {}), /EnergyGridError|requires a value|integer|must be/, args.join(' '));
+  }
+
+  const srv = createApp();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  try {
+    assert.equal((await fetch(`${base}/v1/chargers/near?lat=52.52&lng=13.405&minKw=`)).status, 400);
+    assert.equal((await fetch(`${base}/v1/chargers/near?lat=52.52&lng=13.405&radiusKm=`)).status, 400);
+  } finally {
+    srv.close();
+  }
+});
+
+test('parseEnergyChartsPower skips malformed production_types entries and non-finite timestamps', () => {
+  const payload = {
+    unix_seconds: [1700000000, null],
+    production_types: [
+      null,
+      { name: 123, data: [100, 200] },
+      { name: 'Solar', data: [250, 300] },
+    ],
+  };
+  const rows = core.parseEnergyChartsPower(payload);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].solarMw, 250);
+  assert.equal(core.latestCompleteRow(payload, rows)?.ts, 1700000000);
+});
