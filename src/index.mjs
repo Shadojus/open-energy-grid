@@ -244,15 +244,20 @@ const EC_MAP = [
  */
 export function parseEnergyChartsPower(json) {
   if (!json || !Array.isArray(json.unix_seconds) || !Array.isArray(json.production_types)) throw new EnergyGridError('unexpected energy-charts payload', 'parse_error', 502);
-  return json.unix_seconds.map((ts, i) => {
+  const rows = [];
+  for (let i = 0; i < json.unix_seconds.length; i++) {
+    const ts = json.unix_seconds[i];
+    if (typeof ts !== 'number' || !Number.isFinite(ts)) continue;
     const row = { ts, ...Object.fromEntries(SOURCE_KEYS.map((k) => [k, 0])) };
     for (const pt of json.production_types) {
+      if (!pt || typeof pt.name !== 'string') continue;
       const hit = EC_MAP.find(([re]) => re.test(pt.name));
       const v = pt.data?.[i];
-      if (hit && typeof v === 'number' && v > 0) row[hit[1]] += v;
+      if (hit && typeof v === 'number' && Number.isFinite(v) && v > 0) row[hit[1]] += v;
     }
-    return row;
-  });
+    rows.push(row);
+  }
+  return rows;
 }
 
 /**
@@ -260,13 +265,16 @@ export function parseEnergyChartsPower(json) {
  * times, so the newest rows are often partial and would skew the mix.
  */
 export function latestCompleteRow(json, rows = parseEnergyChartsPower(json)) {
-  const expected = json.production_types.filter((pt) => {
-    if (!EC_MAP.some(([re]) => re.test(pt.name)) || !Array.isArray(pt.data)) return false;
-    const filled = pt.data.filter((v) => typeof v === 'number');
+  const tsIndex = new Map();
+  if (Array.isArray(json?.unix_seconds)) json.unix_seconds.forEach((ts, idx) => { if (typeof ts === 'number' && Number.isFinite(ts)) tsIndex.set(ts, idx); });
+  const expected = (json?.production_types ?? []).filter((pt) => {
+    if (!pt || typeof pt.name !== 'string' || !EC_MAP.some(([re]) => re.test(pt.name)) || !Array.isArray(pt.data)) return false;
+    const filled = pt.data.filter((v) => typeof v === 'number' && Number.isFinite(v));
     return filled.length > rows.length / 2 && filled.some((v) => v > 0);
   });
   for (let i = rows.length - 1; i >= 0; i--) {
-    if (SOURCE_KEYS.some((k) => rows[i][k] > 0) && expected.every((pt) => typeof pt.data[i] === 'number')) return rows[i];
+    const idx = tsIndex.get(rows[i].ts) ?? i;
+    if (SOURCE_KEYS.some((k) => rows[i][k] > 0) && expected.every((pt) => typeof pt.data[idx] === 'number' && Number.isFinite(pt.data[idx]))) return rows[i];
   }
   return undefined;
 }
@@ -274,7 +282,9 @@ export function latestCompleteRow(json, rows = parseEnergyChartsPower(json)) {
 /** Parse /price response → [{ts, priceEurMwh}] */
 export function parseEnergyChartsPrice(json) {
   if (!json || !Array.isArray(json.unix_seconds) || !Array.isArray(json.price)) throw new EnergyGridError('unexpected energy-charts price payload', 'parse_error', 502);
-  return json.unix_seconds.map((ts, i) => ({ ts, priceEurMwh: json.price[i] })).filter((r) => typeof r.priceEurMwh === 'number');
+  return json.unix_seconds
+    .map((ts, i) => ({ ts, priceEurMwh: json.price[i] }))
+    .filter((r) => typeof r.ts === 'number' && Number.isFinite(r.ts) && typeof r.priceEurMwh === 'number' && Number.isFinite(r.priceEurMwh));
 }
 
 // ---------- parsers: SMARD ----------

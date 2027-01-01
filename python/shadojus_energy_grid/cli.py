@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import sys
 from typing import List, Optional, Tuple
 
@@ -66,9 +67,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_NEG_COORD_PAIR_RE = re.compile(r"^(-(?:\d+(?:\.\d+)?|\.\d+))\s*,\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+))$")
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
-    cleaned = [tok for tok in raw if tok != "--json"]
+    cleaned: List[str] = []
+    for tok in raw:
+        if tok == "--json":
+            continue
+        m = _NEG_COORD_PAIR_RE.match(tok.strip())
+        if m:
+            cleaned.extend((m.group(1), m.group(2)))
+        else:
+            cleaned.append(tok)
     parser = build_parser()
     args = parser.parse_args(cleaned)
 

@@ -218,10 +218,6 @@ def _fetch_smard_mix(region: str, timeout_sec: float = 8.0) -> Tuple[Dict[str, i
     stamps = idx.get("timestamps") or []
     if not stamps:
         raise ValueError("SMARD index empty")
-    last = stamps[-1]
-    # The stamp comes from upstream and becomes part of the next URL.
-    if type(last) is not int or last < 0:
-        raise ValueError("SMARD index malformed")
 
     def _publishes(flt: int) -> bool:
         try:
@@ -232,43 +228,60 @@ def _fetch_smard_mix(region: str, timeout_sec: float = 8.0) -> Tuple[Dict[str, i
             raise
         return bool(own.get("timestamps"))
 
-    def _one(item: Tuple[int, str]) -> Optional[Dict[int, float]]:
-        flt, _key = item
-        try:
-            data = _fetch_json(
-                f"https://www.smard.de/app/chart_data/{flt}/{region}/{flt}_{region}_hour_{last}.json",
-                timeout_sec,
-            )
-        except urllib.error.HTTPError as exc:
-            # A region does not publish every source (AT has no lignite and no offshore wind). Only a
-            # source without any index counts as absent; a missing weekly file stays an error.
-            if exc.code == 404 and not _publishes(flt):
-                return None
-            raise
-        pts = {
-            int(p[0] // 1000): float(p[1])
-            for p in (data.get("series") or [])
-            if isinstance(p, list) and len(p) >= 2 and isinstance(p[1], (int, float)) and not isinstance(p[1], bool)
-        }
-        if not pts:
-            raise ValueError(f"SMARD series empty for {flt}")
-        return pts
+    def _load(stamp: Any) -> Tuple[Dict[str, int], int]:
+        # The stamp comes from upstream and becomes part of the next URL.
+        if type(stamp) is not int or stamp < 0:
+            raise ValueError("SMARD index malformed")
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        loaded = list(pool.map(_one, list(SMARD_FILTERS.items())))
-    present = [(key, pts) for key, pts in zip(SMARD_FILTERS.values(), loaded) if pts is not None]
-    if not present:
-        raise ValueError(f"SMARD publishes no series for {_printable(region)}")
-    series = [pts for _key, pts in present]
-    # Sources report at different times: take the newest hour that every series has.
-    common = set(series[0]).intersection(*series[1:])
-    if not common:
-        raise ValueError("SMARD series share no common hour")
-    ts = max(common)
-    mix: Dict[str, int] = {k: 0 for k in SOURCE_KEYS}
-    for key, pts in present:
-        mix[key] += max(0, int(_round_half_up(pts[ts])))
-    return mix, ts
+        def _one(item: Tuple[int, str]) -> Optional[Dict[int, float]]:
+            flt, _key = item
+            try:
+                data = _fetch_json(
+                    f"https://www.smard.de/app/chart_data/{flt}/{region}/{flt}_{region}_hour_{stamp}.json",
+                    timeout_sec,
+                )
+            except urllib.error.HTTPError as exc:
+                # A region does not publish every source (AT has no lignite and no offshore wind). Only a
+                # source without any index counts as absent; a missing weekly file stays an error.
+                if exc.code == 404 and not _publishes(flt):
+                    return None
+                raise
+            pts = {
+                int(p[0] // 1000): float(p[1])
+                for p in (data.get("series") or [])
+                if isinstance(p, list) and len(p) >= 2 and isinstance(p[1], (int, float)) and not isinstance(p[1], bool)
+            }
+            if not pts:
+                raise ValueError(f"SMARD series empty for {flt}")
+            return pts
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            loaded = list(pool.map(_one, list(SMARD_FILTERS.items())))
+        present = [(key, pts) for key, pts in zip(SMARD_FILTERS.values(), loaded) if pts is not None]
+        if not present:
+            raise ValueError(f"SMARD publishes no series for {_printable(region)}")
+        series = [pts for _key, pts in present]
+        # Sources report at different times: take the newest hour that every series has.
+        common = set(series[0]).intersection(*series[1:])
+        if not common:
+            raise ValueError("SMARD series share no common hour")
+        ts = max(common)
+        mix: Dict[str, int] = {k: 0 for k in SOURCE_KEYS}
+        for key, pts in present:
+            mix[key] += max(0, int(_round_half_up(pts[ts])))
+        return mix, ts
+
+    # Right after a week starts the newest file can still be empty for some sources: then the week before counts.
+    last_err: Optional[Exception] = None
+    for stamp in reversed(stamps[-2:]):
+        try:
+            return _load(stamp)
+        except Exception as exc:
+            last_err = exc
+            if "malformed" in str(exc):
+                break
+    assert last_err is not None
+    raise last_err
 
 
 def _latest_complete_row(ptypes: List[Dict[str, Any]], rows: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:

@@ -373,6 +373,39 @@ class TestEnergyGridCore(unittest.TestCase):
             pkg.get_grid_mix("DE", hour=24, live=True)
         self.assertEqual(len(pkg.SOURCE_KEYS), 10)
 
+    def test_smard_falls_back_to_previous_week_when_newest_file_is_empty(self):
+        import shadojus_energy_grid as pkg
+
+        prev_ts = 1700000000000
+        new_ts = prev_ts + 7 * 86400 * 1000
+
+        def fake(url, *_):
+            if url.endswith("index_hour.json"):
+                return {"timestamps": [prev_ts, new_ts]}
+            if f"_{new_ts}.json" in url:
+                return {"series": [[new_ts, None]]}
+            return {"series": [[prev_ts, 150]]}
+
+        original = pkg._fetch_json
+        pkg._fetch_json = fake
+        try:
+            mix, ts = pkg._fetch_smard_mix("DE")
+        finally:
+            pkg._fetch_json = original
+        self.assertEqual(ts, prev_ts // 1000)
+        self.assertEqual(mix["solarMw"], 150)
+
+    def test_cli_southern_hemisphere_comma_coords(self):
+        from shadojus_energy_grid.cli import main as cli_main
+        import io
+        from contextlib import redirect_stdout
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["chargers", "-33.86,151.21", "--radius", "50"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue().strip(), "[]")
+
 
 if __name__ == "__main__":
     unittest.main()

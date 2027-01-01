@@ -37,8 +37,8 @@ export function parseArgs(argv) {
         flags[k] = v;
       } else {
         const nx = argv[i + 1];
-        if (nx === undefined || nx.startsWith('--')) flags[k] = true;
-        else { flags[k] = nx; i++; }
+        if (nx === undefined || nx.startsWith('--')) throw new core.EnergyGridError(`option --${k} requires a value`);
+        flags[k] = nx; i++;
       }
     } else {
       pos.push(a);
