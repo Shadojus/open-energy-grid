@@ -97,8 +97,8 @@ python -B -m unittest discover -s python/tests -t python
 
 - **Fraunhofer ISE Energy-Charts** (`https://api.energy-charts.info`) — `CC BY 4.0` (live generation mix & `?bzn=` spot prices). Attribution: Fraunhofer ISE, energy-charts.info
 - **SMARD — Bundesnetzagentur** (`https://www.smard.de`) — `CC BY 4.0` (live hourly fallback for DE and AT). Attribution: Bundesnetzagentur | SMARD.de
-- **Our World in Data energy dataset** (`https://github.com/owid/energy-data`) — `CC BY 4.0`, bundled as `data/world-grids.json.gz` (annual profiles for 214 countries). Attribution: Ember; Energy Institute – Statistical Review of World Energy; processed by Our World in Data
-- **Bundled `data/seed.json`** — `CC0-1.0`, synthetic: typical-day profiles and 80 sample EV fast-charging hubs (approximate locations, synthetic stall counts)
+- **Our World in Data energy dataset** (`https://github.com/owid/energy-data`) — `CC BY 4.0`, bundled as `data/world-grids.json.gz` (annual profiles for 214 countries, snapshot of 2026-11-29). Attribution: Ember; Energy Institute – Statistical Review of World Energy; processed by Our World in Data
+- **Bundled synthetic seed & sample EV fast-charging hubs** (`data/seed.json`) — `CC0-1.0`: typical-day profiles and 80 sample hubs (approximate locations, synthetic stall counts)
 - **Offline parsers only, no data bundled**: BNetzA Ladesäulenregister CSV (`CC BY 4.0`) and OpenChargeMap JSON (`CC BY 4.0`)
 
 The machine-readable list is `data/SOURCES.json` (`GET /v1/sources`).
